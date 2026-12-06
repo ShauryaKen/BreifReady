@@ -11,6 +11,9 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 
+# 1. Page Config & Semantic Color Scheme (Confirmed / Unclear / Missing)
+
+
 st.set_page_config(
     page_title="BriefReady — AI Scope & Brief Auditor",
     page_icon="📋",
@@ -69,4 +72,23 @@ st.markdown(
 .thread-ts       { text-align: right; font-size: 0.78rem; opacity: 0.68; margin-bottom: 4px; }
 </style>""",
     unsafe_allow_html=True,
+)
+
+# 2. Gemini Client & Structured Output Helper
+
+
+def get_api_key() -> str:
+    try:
+        if "GENAI_API_KEY" in st.secrets:
+            return str(st.secrets["GENAI_API_KEY"]).strip()
+    except Exception:
+        pass
+    return os.environ.get("GENAI_API_KEY", "").strip()
+
+
+MODEL_FALLBstACKS = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-4-hydrogen",
 )
