@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import re
@@ -50,40 +51,21 @@ st.markdown(
     border-radius: 6px;
     margin-bottom: 10px;
 }
-.card-confirmed {
-    border-left: 4px solid #22c55e;
-    background: rgba(34, 197, 94, 0.08);
-    padding: 12px 14px;
+.sec-future {
+    border-left: 5px solid #a855f7;
+    background: rgba(168, 85, 247, 0.14);
+    padding: 10px 14px;
     border-radius: 6px;
-    margin-bottom: 8px;
-}
-.card-pending {
-    border-left: 4px solid #3b82f6;
-    background: rgba(59, 130, 246, 0.08);
-    padding: 12px 14px;
-    border-radius: 6px;
-    margin-bottom: 8px;
-}
-.card-unclear {
-    border-left: 4px solid #f59e0b;
-    background: rgba(245, 158, 11, 0.08);
-    padding: 12px 14px;
-    border-radius: 6px;
-    margin-bottom: 8px;
-}
-.card-missing {
-    border-left: 4px solid #ef4444;
-    background: rgba(239, 68, 68, 0.08);
-    padding: 12px 14px;
-    border-radius: 6px;
-    margin-bottom: 8px;
+    margin-bottom: 10px;
 }
 .badge-confirmed { color: #16a34a; font-weight: 700; font-size: 0.95rem; }
 .badge-pending   { color: #2563eb; font-weight: 700; font-size: 0.95rem; }
 .badge-unclear   { color: #d97706; font-weight: 700; font-size: 0.95rem; }
 .badge-missing   { color: #dc2626; font-weight: 700; font-size: 0.95rem; }
+.badge-future    { color: #9333ea; font-weight: 700; font-size: 0.95rem; }
 .quote-text      { font-style: italic; opacity: 0.92; margin: 6px 0; }
 .meta-line       { margin-top: 6px; font-size: 0.92rem; }
+.reply-quote     { margin-top: 6px; font-size: 0.92rem; font-style: italic; opacity: 0.95; }
 .thread-ts       { text-align: right; font-size: 0.78rem; opacity: 0.68; margin-bottom: 4px; }
 </style>""",
     unsafe_allow_html=True,
@@ -104,7 +86,9 @@ def get_api_key() -> str:
 
 MODEL_FALLBACKS = (
     "gemini-3.5-flash-lite",
-    "gemini-2.5-flash",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-4-hydrogen",
 )
 
 
@@ -162,86 +146,247 @@ def call_gemini_structured(prompt: str, schema_cls: type[BaseModel]):
 
 
 # ---------------------------------------------------------------------------
-# 3. Self-Verifying Pydantic Schemas (4 Classes: Confirmed, Pending, Unclear, Missing)
+# 3. Deterministic Verification, Access State Machine & Decomposition Layer
 # ---------------------------------------------------------------------------
 StatusType = Literal["Confirmed", "Pending", "Unclear", "Missing"]
+AccessStageType = Literal[
+    "not_applicable",
+    "platform_selected",
+    "invitation_sent",
+    "invitation_received",
+    "access_verified",
+]
 
-PENDING_BLOCKER_PHRASES = (
-    "later today",
-    "tomorrow morning",
-    "end of day",
-    "waiting on",
-    "still finalizing",
-    "double-check with",
-    "keep you posted",
-    "haven't sent",
-    "hasn't sent",
-    "send over",
-    "will share",
-    "pending sign-off",
-    "pending approval",
+PENDING_BLOCKER_PATTERNS = (
+    r"\blater today\b",
+    r"\btomorrow\b",
+    r"\bend of day\b",
+    r"\bwaiting on\b",
+    r"\bstill finalizing\b",
+    r"\bdouble[- ]check\b",
+    r"\bkeep you posted\b",
+    r"\bhaven'?t sent\b",
+    r"\bhasn'?t sent\b",
+    r"\bsend (it |them |that )?over\b",
+    r"\bwill share\b",
+    r"\bpending sign[- ]?off\b",
+    r"\bpending approval\b",
+    r"\bbeing prepared\b",
+    r"\bin progress\b",
+    r"\bneed(s)? access\b",
+    r"\bnot (yet )?(provided|shared|sent|received)\b",
+)
+
+ACCESS_INVITE_ONLY_PATTERNS = (
+    r"\binvited you\b",
+    r"\binvitation (has been |was )?sent\b",
+    r"\bsent (you )?(an |the )?invite\b",
+    r"\bcheck whether you can access\b",
+    r"\bconfirm (if|whether) you (can |have )?access\b",
+    r"\bawaiting access\b",
+)
+
+ACCESS_VERIFIED_PATTERNS = (
+    r"\baccess (is )?(verified|confirmed|working|granted)\b",
+    r"\blogged in successfully\b",
+    r"\bcan access the admin\b",
+)
+
+REJECTION_PATTERNS = (
+    r"\bdon'?t need\b",
+    r"\bdo not need\b",
+    r"\bskip (this|that|it)\b",
+    r"\bnot in scope\b",
+    r"\bout of scope\b",
+    r"\bdecided against\b",
+    r"\bno longer needed\b",
+    r"\bdrop (this|that|it)\b",
+)
+
+CONDITIONAL_DEFERRED_PATTERNS = (
+    r"\bphase\s*2\b",
+    r"\bmight consider\b",
+    r"\bmaybe later\b",
+    r"\bif budget allows\b",
+    r"\bdepending on budget\b",
+    r"\bnice[- ]to[- ]have\b",
+    r"\bfuture (release|phase|version|update)\b",
+    r"\bdown the road\b",
+)
+
+MEASURABLE_METRIC_RE = re.compile(
+    r"(\bunder\s+\d+(\.\d+)?\s*(s|sec|seconds|ms|milliseconds|mb|kb)\b"
+    r"|\bwithin\s+\d+(\.\d+)?\s*(s|sec|seconds|ms|milliseconds)\b"
+    r"|\b<\s*\d+(\.\d+)?\s*(s|sec|ms)\b"
+    r"|\b\d+(\.\d+)?%\s*(uptime|sla)\b"
+    r"|\b\d+px\b)",
+    re.IGNORECASE,
+)
+
+VAGUE_UX_TERMS_RE = re.compile(
+    r"\b(smooth(ly)?|user[- ]friendly|intuitive|modern|snappy|seamless|clean|minimal|apple[- ]esque)\b",
+    re.IGNORECASE,
 )
 
 
-class ExtractedItem(BaseModel):
-    title: str = Field(
-        description="Short 2-5 word topic label, e.g., 'UI Design Aesthetic'"
+def _normalize_for_match(text: str) -> str:
+    return (
+        text.replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2013", "-")
+        .replace("\u2014", "-")
     )
+
+
+def verify_verbatim_quote(quote: str, source_text: str) -> tuple[bool, str]:
+    """
+    Returns (is_verified, canonical_quote).
+    Snaps minor whitespace/smart-quote differences back to the exact source substring.
+    """
+    q = (quote or "").strip()
+    if not q or q.lower() == "not mentioned in request":
+        return True, "Not mentioned in request"
+    if q.lower() == "not mentioned in latest reply":
+        return True, "Not mentioned in latest reply"
+
+    if q in source_text:
+        return True, q
+
+    # Try whitespace-flexible & smart-quote normalized regex match against source_text
+    norm_q = _normalize_for_match(q)
+    tokens = [re.escape(tok) for tok in norm_q.split()]
+    if tokens:
+        pattern = r"\s+".join(tokens)
+        norm_src = _normalize_for_match(source_text)
+        m = re.search(pattern, norm_src, flags=re.IGNORECASE)
+        if m:
+            exact_slice = source_text[m.start() : m.end()]
+            return True, exact_slice
+
+    return False, q
+
+
+def classify_access_stage(text: str, title: str = "") -> AccessStageType:
+    combined = f"{title} {text}".lower()
+    is_access_topic = any(
+        k in combined
+        for k in (
+            "access",
+            "admin",
+            "invite",
+            "invitation",
+            "login",
+            "credentials",
+            "account",
+        )
+    )
+    if not is_access_topic:
+        return "not_applicable"
+    if any(re.search(p, combined) for p in ACCESS_VERIFIED_PATTERNS):
+        return "access_verified"
+    if any(re.search(p, combined) for p in ACCESS_INVITE_ONLY_PATTERNS):
+        return "invitation_sent"
+    if any(
+        k in combined
+        for k in ("shopify", "github", "aws", "stripe", "razorpay", "posthog")
+    ):
+        return "platform_selected"
+    return "not_applicable"
+
+
+def is_rejected_or_negated(text: str) -> bool:
+    low = text.lower()
+    return any(re.search(p, low) for p in REJECTION_PATTERNS)
+
+
+def is_conditional_or_future(text: str) -> bool:
+    low = text.lower()
+    return any(re.search(p, low) for p in CONDITIONAL_DEFERRED_PATTERNS)
+
+
+class SubRequirementSpec(BaseModel):
+    label: str = Field(description="Short 2-5 word sub-requirement label")
+    quote: str = Field(
+        description="EXACT verbatim substring from the message, or 'Not mentioned in request'"
+    )
+    is_measurable_or_concrete: bool = Field(
+        description="True ONLY if concrete/measurable (e.g. '<2s load', 'within 5s', 'Shopify', 'Razorpay'); False if vague ('smooth', 'user-friendly', 'modern') or omitted."
+    )
+    is_missing_detail: bool = Field(
+        description="True if this is an unstated implementation detail or missing dependency."
+    )
+    reason: str
+    question: Optional[str] = None
+
+
+class ExtractedItem(BaseModel):
+    title: str = Field(description="Short 2-5 word topic label")
     quote: str = Field(
         description=(
             "EXACT substring copied character-for-character from the client message, "
             "or 'Not mentioned in request' if Missing."
         )
     )
-    contains_concrete_spec: bool = Field(
+    is_rejected_suggestion: bool = Field(
+        default=False,
+        description="True ONLY if the client explicitly rejected, declined, or excluded this item.",
+    )
+    is_future_possibility: bool = Field(
+        default=False,
         description=(
-            "True ONLY if the quote specifies exact numbers, dates, tools, formats, "
-            "or explicit delegation."
-        )
+            "True ONLY when the client mentions a tentative/conditional/Phase 2 idea "
+            "('might consider', 'maybe later', 'Phase 2', 'if budget allows')."
+        ),
+    )
+    access_stage: AccessStageType = Field(
+        default="not_applicable",
+        description="For access/account items: platform_selected | invitation_sent | invitation_received | access_verified; otherwise not_applicable.",
+    )
+    contains_concrete_spec: bool = Field(
+        description="True ONLY if the quote specifies concrete details, measurable targets, tools, or explicit feature inclusion."
     )
     has_pending_dependency: bool = Field(
-        description=(
-            "True ONLY if a tool/direction is named, but credentials, files, or third-party "
-            "approval are promised later or blocked (e.g., 'send over the API key later today', 'waiting on ops')."
-        )
+        description="True ONLY if access/invite/export/credentials/approval are still pending or unverified."
     )
     contains_hedging_or_ambiguity: bool = Field(
+        description="True if the quote uses vague/subjective wording ('smooth', 'user-friendly', 'modern', 'fast') without metrics."
+    )
+    sub_requirements: list[SubRequirementSpec] = Field(
+        default_factory=list,
         description=(
-            "True if the quote uses subjective/vague adjectives ('modern', 'snappy', 'early next week') "
-            "without concrete metrics or exact dates."
-        )
+            "Atomic decomposition of this requirement into independent sub-specs: "
+            "(1) requested feature or measurable SLA, (2) vague UX expectations, (3) missing implementation details."
+        ),
     )
     self_audit_check: str = Field(
-        description=(
-            "Double-check verification: confirm quote is copied verbatim and explain why "
-            "Confirmed, Pending, Unclear, or Missing strictly follows the rubric."
-        )
+        description="Verify verbatim quote, check if rejected/conditional, check access stage, and verify atomic splitting."
     )
-    status: StatusType = Field(
-        description=(
-            "Rubric: 'Missing' if quote is 'Not mentioned in request'; "
-            "'Pending' if has_pending_dependency is True; "
-            "'Unclear' if contains_hedging_or_ambiguity is True or contains_concrete_spec is False; "
-            "'Confirmed' ONLY when concrete, unambiguous, and immediately actionable."
-        )
+    status: StatusType
+    reason: str = Field(
+        description="Up-to-date explanation tied directly to the verified quote"
     )
-    reason: str = Field(description="Clear explanation tied directly to the quote")
     question: Optional[str] = Field(
         default=None,
-        description="Specific clarification or follow-up ETA question if Pending, Unclear, or Missing; null if Confirmed",
+        description="Follow-up question if Pending, Unclear, or Missing and NOT a future possibility; null otherwise",
     )
 
 
 class InitialBriefResponse(BaseModel):
     project_summary: str = Field(
-        description="Concise 1-2 sentence summary of the project goal"
+        description="Concise 1-2 sentence summary of the confirmed/active project goal"
     )
     items: list[ExtractedItem]
     deliverables_checklist: list[str] = Field(
-        description="Concrete, actionable deliverables implied by the request"
+        description="Concrete deliverables the DEVELOPER builds/delivers (exclude client-provided access, raw exports, or API keys)."
+    )
+    client_inputs_checklist: list[str] = Field(
+        default_factory=list,
+        description="Inputs, access, exports, assets, or credentials the CLIENT must provide.",
     )
     client_followup_message: str = Field(
-        description="Polite, structured message asking all Pending, Unclear, and Missing questions"
+        description="Polite, structured message asking only active Pending, Unclear, and Missing questions"
     )
 
 
@@ -251,83 +396,288 @@ class ExistingItemUpdate(BaseModel):
         description="True ONLY if the latest reply explicitly revokes, changes, or contradicts an already-Confirmed item."
     )
     evidence_quote_from_reply: str = Field(
-        description="Exact substring from the latest reply addressing this item, or 'Not mentioned in latest reply'."
+        description=(
+            "EXACT substring copied character-for-character from the latest reply that clarifies, "
+            "updates, or addresses this item, or 'Not mentioned in latest reply'."
+        )
+    )
+    access_stage: AccessStageType = Field(
+        default="not_applicable",
+        description="Updated access stage if this item involves account/admin access.",
     )
     has_pending_dependency: bool = Field(
-        description="True if the item has a clear decision/tool but is still awaiting credentials, assets, or sign-off."
+        description="True if the item still awaits access verification, file/export delivery, credentials, or approval."
+    )
+    is_future_possibility: Optional[bool] = Field(
+        default=None,
+        description="Set to True if clarified as conditional/Phase 2, False if committed to current scope, or null to keep.",
+    )
+    decomposed_sub_items: list[SubRequirementSpec] = Field(
+        default_factory=list,
+        description=(
+            "If the reply answers part of this item concretely (e.g., '<2s load' or '<5s checkout') "
+            "while leaving another part vague ('smooth browsing') or missing, list the atomic sub-items here so they are tracked separately."
+        ),
     )
     self_audit_check: str = Field(
-        description="Verify prior status, quote evidence, and whether the item is Confirmed, Pending, Unclear, or Missing."
+        description="Verify verbatim quote from reply, access stage, and ensure reason/quote are updated without stale text."
     )
     new_status: StatusType
+    updated_reason: str = Field(
+        description="Up-to-date current reason reflecting the item's latest state (never leave stale 'not provided yet' text if now provided)."
+    )
     resolution_note: str = Field(
         description="Concise summary of what the client said and why status stayed or changed"
     )
     updated_question: Optional[str] = Field(
         default=None,
-        description="Follow-up question if still Pending, Unclear, or Missing; null if Confirmed",
+        description="Follow-up question if still active Pending, Unclear, or Missing; null if Confirmed or future possibility",
     )
 
 
 class ReanalysisResponse(BaseModel):
+    updated_project_summary: str = Field(
+        description="Synchronized 1-2 sentence summary reflecting the LATEST approved scope, budget, deadline, and stack."
+    )
     existing_updates: list[ExistingItemUpdate] = Field(
         description="Status audit for EVERY existing item in the current brief"
     )
     newly_introduced_items: list[ExtractedItem] = Field(
-        description=(
-            "Brand-new Confirmed, Pending, Unclear, or Missing requirements, scope creep, contradictions, "
-            "or pending dependencies (e.g., missing API keys, new tech stacks, unconfirmed deadlines) "
-            "introduced in the client's latest reply that were NOT in the existing items list."
-        )
+        description="Brand-new items introduced in the client's latest reply that were NOT in existing items."
     )
     updated_deliverables: list[str] = Field(
-        description="Updated concrete deliverables checklist"
+        description="Updated developer deliverables checklist (only developer-built deliverables, reflecting latest approved values)."
+    )
+    updated_client_inputs: list[str] = Field(
+        default_factory=list,
+        description="Updated checklist of client-provided inputs (access, exports, assets, credentials).",
     )
     client_followup_message: str = Field(
-        description="Polite follow-up message covering ALL remaining AND newly discovered Pending, Unclear, and Missing items"
+        description="Polite follow-up message covering active Pending, Unclear, and Missing items"
     )
 
 
 class TargetedReplyResponse(BaseModel):
-    client_followup_message: str = Field(
-        description="Polite, concise, structured message to the client asking ONLY about the specified issues"
-    )
+    client_followup_message: str
 
 
 class SimulatedSampleReplyResponse(BaseModel):
-    simulated_reply: str = Field(
-        description=(
-            "Realistic follow-up email/message from the client addressing prior replies and open "
-            "Pending/Unclear/Missing items (resolving most clearly, keeping 1-2 pending/ambiguous or "
-            "introducing a realistic new constraint/blocker)."
-        )
-    )
+    simulated_reply: str
 
 
-def verify_and_sanitize_item(it_dict: dict, source_text: str) -> dict:
-    """Deterministic Python guardrail enforcing verbatim quote checks and Pending blocker rules."""
-    quote = it_dict.get("quote", "").strip()
-    if quote != "Not mentioned in request" and quote not in source_text:
+def apply_deterministic_guardrails(it_dict: dict, source_text: str) -> dict:
+    """
+    Deterministic Python enforcement layer for:
+    1. Verbatim quote verification & exact substring snapping
+    2. Access stage verification (invitation_sent != access_verified)
+    3. Pending blocker detection
+    4. Conditional/future isolation
+    """
+    raw_quote = it_dict.get("quote", "").strip()
+    verified, canonical_quote = verify_verbatim_quote(raw_quote, source_text)
+    it_dict["quote"] = canonical_quote
+    it_dict["quote_verified"] = verified
+
+    if not verified:
         it_dict["history"].append(
-            "[Auto-Audit] Note: Model slightly normalized whitespace/punctuation in quote."
+            f"[Auto-Audit] Warning: Quote could not be verified verbatim in source text: '{raw_quote}'"
         )
+        if it_dict["status"] == "Confirmed":
+            it_dict["status"] = "Unclear"
+            it_dict["reason"] = (
+                f"{it_dict['reason']} [Auto-Audit: Downgraded from Confirmed because evidence quote was not verbatim in message.]"
+            )
 
-    lower_q = quote.lower()
+    # Conditional / Future check
+    if it_dict.get("is_future_possibility") or is_conditional_or_future(
+        canonical_quote
+    ):
+        it_dict["is_future_possibility"] = True
+        it_dict["question"] = None
+        return it_dict
+
+    # Access-stage state machine enforcement
+    detected_stage = classify_access_stage(canonical_quote, it_dict.get("title", ""))
+    model_stage = it_dict.get("access_stage", "not_applicable")
+    effective_stage = (
+        detected_stage if detected_stage != "not_applicable" else model_stage
+    )
+    it_dict["access_stage"] = effective_stage
+
+    if effective_stage in (
+        "platform_selected",
+        "invitation_sent",
+        "invitation_received",
+    ):
+        if it_dict["status"] == "Confirmed":
+            it_dict["status"] = "Pending"
+            it_dict["reason"] = (
+                f"Access stage is '{effective_stage}' — actual access has not been verified yet."
+            )
+            if not it_dict.get("question"):
+                it_dict["question"] = (
+                    f"Could you confirm once '{it_dict['title']}' access is active and verified?"
+                )
+            it_dict["history"].append(
+                f"[Auto-Audit] Locked status to Pending (access_stage={effective_stage}; invitation/selection is not verified access)."
+            )
+        return it_dict
+
+    # Pending blocker regex check
     if it_dict["status"] == "Confirmed" and any(
-        p in lower_q for p in PENDING_BLOCKER_PHRASES
+        re.search(p, canonical_quote, flags=re.IGNORECASE)
+        for p in PENDING_BLOCKER_PATTERNS
     ):
         it_dict["status"] = "Pending"
-        it_dict["reason"] += (
-            " (Auto-classified as Pending: awaits promised credentials, assets, or sign-off.)"
+        it_dict["reason"] = (
+            f"{it_dict['reason']} (Auto-classified as Pending: awaits delivery or verification.)"
         )
         if not it_dict.get("question"):
             it_dict["question"] = (
-                f"When can we expect '{it_dict['title']}' to be shared/finalized?"
+                f"When can we expect '{it_dict['title']}' to be delivered or verified?"
             )
         it_dict["history"].append(
-            "[Auto-Audit] Reclassified Confirmed → Pending due to deferred delivery/blocker phrase."
+            "[Auto-Audit] Reclassified Confirmed → Pending due to pending delivery/blocker phrase."
         )
+
     return it_dict
+
+
+def decompose_compound_item(
+    base_item: dict,
+    sub_specs: list[SubRequirementSpec],
+    source_text: str,
+    source_label: str,
+    ts: str,
+) -> list[dict]:
+    """
+    Deterministically splits a compound item into atomic requirements when:
+    - Gemini returned distinct sub_requirements (e.g., measurable SLA + vague UX + missing specs), OR
+    - Regex detects both a measurable performance metric and vague UX wording inside the same item.
+    """
+    if base_item.get("is_future_possibility"):
+        return [base_item]
+
+    # Case A: Structured sub_requirements provided with mixed concrete vs. vague/missing specs
+    if len(sub_specs) >= 2:
+        has_concrete = any(
+            s.is_measurable_or_concrete and not s.is_missing_detail for s in sub_specs
+        )
+        has_non_concrete = any(
+            (not s.is_measurable_or_concrete) or s.is_missing_detail for s in sub_specs
+        )
+        if has_concrete and has_non_concrete:
+            atomic_items = []
+            for idx, sub in enumerate(sub_specs):
+                _, clean_q = verify_verbatim_quote(sub.quote, source_text)
+                if sub.is_missing_detail or clean_q == "Not mentioned in request":
+                    sub_status: StatusType = "Missing"
+                elif sub.is_measurable_or_concrete:
+                    sub_status = "Confirmed"
+                else:
+                    sub_status = "Unclear"
+
+                child = {
+                    "id": base_item["id"] if idx == 0 else -1,
+                    "title": sub.label,
+                    "status": sub_status,
+                    "access_stage": "not_applicable",
+                    "quote": clean_q,
+                    "initial_quote": base_item.get("initial_quote", clean_q),
+                    "quote_verified": True,
+                    "reason": sub.reason,
+                    "question": None
+                    if sub_status == "Confirmed"
+                    else (
+                        sub.question
+                        or f"Could you clarify the specific acceptance criteria for '{sub.label}'?"
+                    ),
+                    "is_future_possibility": False,
+                    "resolution": f"Decomposed from '{base_item['title']}' in {source_label}."
+                    if source_label != "Original Client Request"
+                    else "",
+                    "resolution_source": source_label
+                    if source_label != "Original Client Request"
+                    else "",
+                    "resolution_quote": clean_q
+                    if source_label != "Original Client Request"
+                    else "",
+                    "history": list(base_item["history"])
+                    + [
+                        f"[{ts}] Decomposed atomic sub-requirement '{sub.label}' as {sub_status} ({source_label})."
+                    ],
+                }
+                atomic_items.append(apply_deterministic_guardrails(child, source_text))
+            return atomic_items
+
+    # Case B: Regex fallback — single Confirmed item contains BOTH a measurable metric AND vague UX language
+    q_text = base_item.get("quote", "")
+    if (
+        base_item["status"] == "Confirmed"
+        and MEASURABLE_METRIC_RE.search(q_text)
+        and VAGUE_UX_TERMS_RE.search(q_text)
+    ):
+        vague_matches = sorted(
+            {m.group(0).lower() for m in VAGUE_UX_TERMS_RE.finditer(q_text)}
+        )
+        vague_label = ", ".join(vague_matches)
+        ux_item = {
+            "id": -1,
+            "title": f"UX Expectation ({vague_label})",
+            "status": "Unclear",
+            "access_stage": "not_applicable",
+            "quote": q_text,
+            "initial_quote": base_item.get("initial_quote", q_text),
+            "quote_verified": base_item.get("quote_verified", True),
+            "reason": (
+                f"Subjective usability descriptor(s) ({vague_label}) lack measurable acceptance criteria "
+                f"and were split from measurable performance targets."
+            ),
+            "question": f"What specific criteria or benchmarks define '{vague_label}' for you?",
+            "is_future_possibility": False,
+            "resolution": f"Split from '{base_item['title']}' in {source_label}.",
+            "resolution_source": source_label,
+            "resolution_quote": q_text,
+            "history": [
+                f"[{ts}] [Auto-Audit] Split vague UX expectation ({vague_label}) as Unclear from measurable target in '{base_item['title']}'."
+            ],
+        }
+        base_item["history"].append(
+            f"[{ts}] [Auto-Audit] Retained measurable target as Confirmed; split vague UX ({vague_label}) into separate Unclear item."
+        )
+        return [base_item, ux_item]
+
+    return [base_item]
+
+
+def recompute_project_summary(model_summary: str, items: list[dict]) -> str:
+    """
+    Ensures project_summary always reflects latest Confirmed items and never lags behind
+    status/budget/deadline updates.
+    """
+    base = (model_summary or "").strip()
+    confirmed = [
+        it
+        for it in items
+        if not it.get("is_future_possibility") and it["status"] == "Confirmed"
+    ]
+    pending = [
+        it
+        for it in items
+        if not it.get("is_future_possibility") and it["status"] == "Pending"
+    ]
+    if not confirmed and not pending:
+        return base
+
+    confirmed_titles = ", ".join(it["title"] for it in confirmed[:6])
+    pending_titles = ", ".join(it["title"] for it in pending[:4])
+    audit_tail = []
+    if confirmed_titles:
+        audit_tail.append(f"Confirmed: {confirmed_titles}.")
+    if pending_titles:
+        audit_tail.append(f"Pending: {pending_titles}.")
+    tail_str = " ".join(audit_tail)
+    return f"{base} ({tail_str})" if base else tail_str
 
 
 # ---------------------------------------------------------------------------
@@ -378,6 +728,7 @@ def init_state():
         "project_summary": "",
         "brief_items": [],
         "deliverables": [],
+        "client_inputs": [],
         "followup_msg_input": "",
         "draft_brief_input": "",
         "json_snapshot_text": "",
@@ -401,7 +752,14 @@ def get_open_problem_items() -> list[dict]:
     return [
         it
         for it in st.session_state.brief_items
-        if it["status"] in ("Pending", "Unclear", "Missing")
+        if not it.get("is_future_possibility")
+        and it["status"] in ("Pending", "Unclear", "Missing")
+    ]
+
+
+def get_future_possibility_items() -> list[dict]:
+    return [
+        it for it in st.session_state.brief_items if it.get("is_future_possibility")
     ]
 
 
@@ -411,29 +769,53 @@ def build_markdown_brief() -> str:
         lines += [f"**Summary:** {st.session_state.project_summary}", ""]
 
     for status in ("Confirmed", "Pending", "Unclear", "Missing"):
-        group = [it for it in st.session_state.brief_items if it["status"] == status]
+        group = [
+            it
+            for it in st.session_state.brief_items
+            if not it.get("is_future_possibility") and it["status"] == status
+        ]
         lines.append(f"## {status} ({len(group)})")
         if not group:
             lines.append("- None")
         for it in group:
             lines.append(f"- **{it['title']}**: {it['reason']}")
-            lines.append(f'  - *Source Quote:* "{it["quote"]}"')
+            lines.append(f'  - *Current Evidence Quote:* "{it["quote"]}"')
+            if it.get("initial_quote") and it["initial_quote"] != it["quote"]:
+                lines.append(f'  - *Initial Quote:* "{it["initial_quote"]}"')
             if it.get("resolution"):
                 lines.append(f"  - *Latest Update:* {it['resolution']}")
         lines.append("")
 
+    future_items = get_future_possibility_items()
+    lines.append(f"## Future / Conditional Possibilities ({len(future_items)})")
+    if not future_items:
+        lines.append("- None")
+    for f_it in future_items:
+        lines.append(f"- **{f_it['title']}**: {f_it['reason']}")
+        lines.append(f'  - *Quote:* "{f_it["quote"]}"')
+    lines.append("")
+
     open_probs = get_open_problem_items()
     lines.append("## Open Pending, Unclear & Missing Items")
     if not open_probs:
-        lines.append("- None! All scope items confirmed and unblocked.")
+        lines.append("- None! All active scope items confirmed and unblocked.")
     for p in open_probs:
         q_part = f" — *Question:* {p['question']}" if p.get("question") else ""
         lines.append(f"- **[{p['status']}] {p['title']}**: {p['reason']}{q_part}")
     lines.append("")
 
-    lines.append("## Deliverables Checklist")
+    lines.append("## Developer Deliverables Checklist")
+    if not st.session_state.deliverables:
+        lines.append("- None")
     for d in st.session_state.deliverables:
         lines.append(f"- [ ] {d}")
+    lines.append("")
+
+    lines.append("## Client-Provided Inputs & Dependencies")
+    if not st.session_state.client_inputs:
+        lines.append("- None")
+    for c_in in st.session_state.client_inputs:
+        lines.append(f"- [ ] {c_in}")
     lines.append("")
 
     return "\n".join(lines)
@@ -441,13 +823,14 @@ def build_markdown_brief() -> str:
 
 def build_json_snapshot() -> str:
     payload = {
-        "schema_version": "2.0",
+        "schema_version": "3.0",
         "exported_at": now_ts(),
         "project_summary": st.session_state.project_summary,
         "original_request_record": st.session_state.original_request_record,
         "reply_records": st.session_state.reply_records,
         "brief_items": st.session_state.brief_items,
         "deliverables": st.session_state.deliverables,
+        "client_inputs": st.session_state.client_inputs,
         "followup_msg_input": st.session_state.followup_msg_input,
         "draft_brief_input": st.session_state.draft_brief_input,
         "next_id": st.session_state.next_id,
@@ -466,6 +849,11 @@ def load_json_snapshot(raw_json: str):
         raise ValueError("Invalid BriefReady JSON snapshot: missing 'brief_items'.")
 
     items = data.get("brief_items") or []
+    for it in items:
+        it.setdefault("initial_quote", it.get("quote", ""))
+        it.setdefault("access_stage", "not_applicable")
+        it.setdefault("quote_verified", True)
+
     max_existing_id = max([int(it.get("id", 0)) for it in items], default=0)
 
     st.session_state.original_request_record = data.get("original_request_record")
@@ -473,6 +861,7 @@ def load_json_snapshot(raw_json: str):
     st.session_state.project_summary = str(data.get("project_summary") or "")
     st.session_state.brief_items = list(items)
     st.session_state.deliverables = list(data.get("deliverables") or [])
+    st.session_state.client_inputs = list(data.get("client_inputs") or [])
     st.session_state.followup_msg_input = str(data.get("followup_msg_input") or "")
     st.session_state.draft_brief_input = (
         str(data.get("draft_brief_input") or "") or build_markdown_brief()
@@ -487,39 +876,57 @@ def load_json_snapshot(raw_json: str):
 # ---------------------------------------------------------------------------
 def run_initial_analysis(request_text: str):
     prompt = f"""
-You are a senior freelance project scoping auditor. Analyze the raw client request below and classify every requirement strictly into one of four statuses: Confirmed, Pending, Unclear, or Missing.
+You are a senior freelance project scoping auditor. Analyze the raw client request below and classify every requirement into Confirmed, Pending, Unclear, or Missing.
 
-Classification Rubric (Double-check every item before assigning status):
-1. Confirmed: Concrete, unambiguous, and immediately actionable (exact dates, metrics, tools, or explicit sign-off) with NO pending blockers.
-2. Pending: A decision or tool is named, but credentials, assets, API keys, or third-party approval are deferred or promised later (e.g., "will send API key later today", "waiting on ops").
-3. Unclear: Mentioned with vague, subjective, or tentative language ("modern", "snappy", "early next week") lacking concrete numbers or acceptance criteria.
-4. Missing: Essential project detail not mentioned at all in the request (exact deadline, budget/payment terms, revision policy, target devices/stack, access credentials). Use exact quote "Not mentioned in request".
-
-Rules:
-- Copy exact verbatim substrings from the client request for all Confirmed, Pending, and Unclear quotes.
-- Fill out `contains_concrete_spec`, `has_pending_dependency`, `contains_hedging_or_ambiguity`, and `self_audit_check` carefully before picking `status`.
-- Generate a concrete Deliverables Checklist and a polite client follow-up message asking every question from Pending, Unclear, and Missing items.
+Strict Rules:
+1. Atomic Requirement Decomposition: Populate `sub_requirements` whenever a sentence mixes measurable targets with vague UX terms (e.g., "fast" + "smooth") OR requests a feature without implementation details (e.g., "search" requested vs. search fields/filters missing).
+2. Rejected / Excluded Suggestions: If the client explicitly rejects or declines something ("we don't need X", "skip X"), set `is_rejected_suggestion=True` so it is NOT added as a required feature.
+3. Conditional / Future Scope: If something is tentative, conditional, or Phase 2 ("might consider", "maybe later", "Phase 2", "if budget allows"), set `is_future_possibility=True` and `question=null`.
+4. Access Lifecycle Stages: For account/admin access, never mark `Confirmed` unless access is explicitly verified. Sending an invitation is `invitation_sent` (`Pending`).
+5. Separate Developer Deliverables (`deliverables_checklist`) from Client Inputs (`client_inputs_checklist`: admin access, database exports, brand assets, API keys).
 
 Client Request:
 \"\"\"{request_text}\"\"\"
 """
     res = call_gemini_structured(prompt, InitialBriefResponse)
     ts = now_ts()
-    items = []
-    for idx, it in enumerate(res.items, 1):
-        item_dict = {
-            "id": idx,
+    final_items: list[dict] = []
+    next_id = 1
+
+    for it in res.items:
+        if it.is_rejected_suggestion or is_rejected_or_negated(it.quote):
+            continue
+
+        base_dict = {
+            "id": next_id,
             "title": it.title,
             "status": it.status,
+            "access_stage": it.access_stage,
             "quote": it.quote,
+            "initial_quote": it.quote,
+            "quote_verified": True,
             "reason": it.reason,
-            "question": it.question,
+            "question": None if it.is_future_possibility else it.question,
+            "is_future_possibility": bool(it.is_future_possibility),
             "resolution": "",
+            "resolution_source": "",
+            "resolution_quote": "",
             "history": [
                 f"[{ts}] Initial extraction as {it.status} ({it.self_audit_check})"
             ],
         }
-        items.append(verify_and_sanitize_item(item_dict, request_text))
+        base_dict = apply_deterministic_guardrails(base_dict, request_text)
+        split_items = decompose_compound_item(
+            base_dict,
+            it.sub_requirements,
+            request_text,
+            "Original Client Request",
+            ts,
+        )
+        for s_it in split_items:
+            s_it["id"] = next_id
+            next_id += 1
+            final_items.append(s_it)
 
     st.session_state.original_request_record = {
         "label": "Original Client Request",
@@ -527,21 +934,29 @@ Client Request:
         "content": request_text,
     }
     st.session_state.reply_records = []
-    st.session_state.brief_items = items
-    st.session_state.next_id = len(items) + 1
-    st.session_state.project_summary = res.project_summary
+    st.session_state.brief_items = final_items
+    st.session_state.next_id = next_id
+    st.session_state.project_summary = recompute_project_summary(
+        res.project_summary, final_items
+    )
     st.session_state.deliverables = list(res.deliverables_checklist)
+    st.session_state.client_inputs = list(res.client_inputs_checklist)
     st.session_state.followup_msg_input = res.client_followup_message
     sync_generated_outputs()
     st.session_state.last_error_tb = ""
 
 
 def run_reply_reanalysis(reply_text: str):
+    reply_num = len(st.session_state.reply_records) + 1
+    reply_label = f"Client Reply #{reply_num}"
+
     existing_payload = [
         {
             "id": it["id"],
             "title": it["title"],
             "current_status": it["status"],
+            "access_stage": it.get("access_stage", "not_applicable"),
+            "is_future_possibility": bool(it.get("is_future_possibility", False)),
             "quote": it["quote"],
             "reason": it["reason"],
             "current_resolution": it.get("resolution", ""),
@@ -551,87 +966,195 @@ def run_reply_reanalysis(reply_text: str):
     ]
 
     prompt = f"""
-You are auditing a client's reply against an existing project brief. You MUST perform TWO mandatory steps and double-check every classification:
+You are auditing a client's reply ({reply_label}) against an existing project brief.
 
-STEP 1 — Audit ALL existing items (`existing_updates`):
-- Return an update entry for EVERY item ID in Existing Brief Items.
-- CRITICAL STABILITY RULE: If an item's `current_status` is already 'Confirmed', it MUST stay 'Confirmed' (set `contradicts_prior_confirmation=False`) UNLESS the client's latest reply explicitly contradicts, changes, reopens, or invalidates that confirmed requirement. Never regress a 'Confirmed' item merely because the latest reply didn't repeat it.
-- Move 'Pending', 'Unclear', or 'Missing' items to 'Confirmed' ONLY when the client supplies concrete, unblocked details or delivers the awaited credentials/sign-off.
-- Use 'Pending' when the client confirms the direction/tool but defers delivery of credentials, assets, or stakeholder approval (e.g., "ops person will send API key later today").
-- Use 'Unclear' when an answer remains vague/ambiguous without concrete acceptance criteria.
+Rules:
+1. Synchronize `updated_project_summary`, `updated_deliverables`, and `updated_client_inputs` to reflect the LATEST approved scope, budget, deadline, and stack after {reply_label}. Keep client-provided access/exports/assets/API keys in `updated_client_inputs`, NOT `updated_deliverables`.
+2. Audit EVERY existing item (`existing_updates`):
+   - Keep `Confirmed` items `Confirmed` unless explicitly contradicted/revoked (`contradicts_prior_confirmation=True`).
+   - NEVER confirm access merely because an invitation was sent or the client asks you to check access (`access_stage="invitation_sent"` -> `Pending`).
+   - Always write an up-to-date `updated_reason` reflecting the item's CURRENT state (remove stale "not provided yet" text once attached/clarified).
+   - If a reply partially resolves a vague item with a measurable target (e.g., "<2s load" or "<5s checkout") while leaving another part vague ("smooth browsing") or missing, populate `decomposed_sub_items` so each sub-requirement gets its own status.
+3. Extract `newly_introduced_items` (ignoring rejected suggestions; marking conditional/Phase 2 ideas with `is_future_possibility=True`).
 
-STEP 2 — Extract ALL newly introduced items (`newly_introduced_items`):
-- Scan the client's reply for NEW requirements, scope additions, tech stack choices, or pending blockers that were NOT in the existing items list.
-- Apply the exact same 4-class rubric (Confirmed, Pending, Unclear, Missing) with verbatim quotes and self-audit checks.
+Current Project Summary:
+{st.session_state.project_summary}
 
 Existing Brief Items:
 {json.dumps(existing_payload, indent=2)}
 
-Client's Latest Reply:
+{reply_label}:
 \"\"\"{reply_text}\"\"\"
 """
     res = call_gemini_structured(prompt, ReanalysisResponse)
     ts = now_ts()
     updates_by_id = {u.item_id: u for u in res.existing_updates}
 
+    updated_list: list[dict] = []
+    spawned_items: list[dict] = []
+
     for it in st.session_state.brief_items:
         upd = updates_by_id.get(it["id"])
         if not upd:
+            updated_list.append(it)
             continue
+
         old_status = it["status"]
         new_status = upd.new_status
+        raw_ev_quote = (upd.evidence_quote_from_reply or "").strip()
+        has_reply_quote = bool(
+            raw_ev_quote and raw_ev_quote.lower() != "not mentioned in latest reply"
+        )
 
-        # Deterministic Python lock: never regress a Confirmed item unless explicitly contradicted
+        verified_ev = True
+        ev_quote = raw_ev_quote
+        if has_reply_quote:
+            verified_ev, ev_quote = verify_verbatim_quote(raw_ev_quote, reply_text)
+
+        if upd.is_future_possibility is not None:
+            it["is_future_possibility"] = bool(upd.is_future_possibility)
+
+        # Lock Confirmed unless explicitly contradicted
         if old_status == "Confirmed" and not upd.contradicts_prior_confirmation:
             new_status = "Confirmed"
 
-        # Deterministic Python check: deferred delivery/blocker stays Pending
-        if new_status == "Confirmed" and (
-            upd.has_pending_dependency
-            or any(
-                p in upd.evidence_quote_from_reply.lower()
-                for p in PENDING_BLOCKER_PHRASES
+        # Deterministic access-stage enforcement
+        if has_reply_quote:
+            det_stage = classify_access_stage(ev_quote, it["title"])
+            eff_stage = det_stage if det_stage != "not_applicable" else upd.access_stage
+            if eff_stage != "not_applicable":
+                it["access_stage"] = eff_stage
+
+        if (
+            it.get("access_stage")
+            in (
+                "platform_selected",
+                "invitation_sent",
+                "invitation_received",
+            )
+            and new_status == "Confirmed"
+        ):
+            new_status = "Pending"
+
+        # Pending blocker check on reply quote
+        if (
+            not it.get("is_future_possibility")
+            and new_status == "Confirmed"
+            and (
+                upd.has_pending_dependency
+                or (
+                    has_reply_quote
+                    and any(
+                        re.search(p, ev_quote, flags=re.IGNORECASE)
+                        for p in PENDING_BLOCKER_PATTERNS
+                    )
+                )
             )
         ):
             new_status = "Pending"
 
+        status_changed = old_status != new_status
+        meaningful_update = status_changed or has_reply_quote
+
         it["status"] = new_status
-        it["resolution"] = upd.resolution_note
-        it["question"] = upd.updated_question if new_status != "Confirmed" else None
-        if old_status != new_status:
-            it["history"].append(
-                f"[{ts}] {old_status} → {new_status}: {upd.resolution_note}"
+        it["question"] = (
+            None
+            if (new_status == "Confirmed" or it.get("is_future_possibility"))
+            else upd.updated_question
+        )
+
+        if has_reply_quote:
+            # Synchronize active evidence quote & reason so stale initial text never persists
+            it["quote"] = ev_quote
+            it["quote_verified"] = verified_ev
+            it["resolution_source"] = reply_label
+            it["resolution_quote"] = ev_quote
+
+        if upd.updated_reason and upd.updated_reason.strip():
+            it["reason"] = upd.updated_reason.strip()
+
+        if meaningful_update:
+            it["resolution"] = upd.resolution_note
+            quote_log = (
+                f' | Quote ({reply_label}): "{ev_quote}"' if has_reply_quote else ""
             )
-        else:
-            it["history"].append(f"[{ts}] Remained {new_status}: {upd.resolution_note}")
+            if status_changed:
+                it["history"].append(
+                    f"[{ts}] {old_status} → {new_status} ({reply_label}): {upd.resolution_note}{quote_log}"
+                )
+            else:
+                it["history"].append(
+                    f"[{ts}] Updated in {reply_label} ({new_status}): {upd.resolution_note}{quote_log}"
+                )
+
+        # Decompose if reply split a compound requirement into measurable + vague/missing parts
+        split_result = decompose_compound_item(
+            it,
+            upd.decomposed_sub_items,
+            reply_text,
+            reply_label,
+            ts,
+        )
+        updated_list.append(split_result[0])
+        if len(split_result) > 1:
+            spawned_items.extend(split_result[1:])
+
+    for sp in spawned_items:
+        sp["id"] = st.session_state.next_id
+        st.session_state.next_id += 1
+        updated_list.append(sp)
 
     for new_it in res.newly_introduced_items:
+        if new_it.is_rejected_suggestion or is_rejected_or_negated(new_it.quote):
+            continue
+
         new_item_dict = {
             "id": st.session_state.next_id,
             "title": new_it.title,
             "status": new_it.status,
+            "access_stage": new_it.access_stage,
             "quote": new_it.quote,
+            "initial_quote": new_it.quote,
+            "quote_verified": True,
             "reason": new_it.reason,
-            "question": new_it.question,
-            "resolution": "Newly surfaced from client reply.",
+            "question": None if new_it.is_future_possibility else new_it.question,
+            "is_future_possibility": bool(new_it.is_future_possibility),
+            "resolution": f"Newly surfaced from {reply_label}.",
+            "resolution_source": reply_label,
+            "resolution_quote": (
+                new_it.quote if new_it.quote != "Not mentioned in request" else ""
+            ),
             "history": [
-                f"[{ts}] New item surfaced from reply as {new_it.status} ({new_it.self_audit_check})"
+                f"[{ts}] New item surfaced from {reply_label} as {new_it.status} ({new_it.self_audit_check})"
             ],
         }
-        new_item_dict = verify_and_sanitize_item(new_item_dict, reply_text)
-        st.session_state.brief_items.append(new_item_dict)
-        st.session_state.next_id += 1
+        new_item_dict = apply_deterministic_guardrails(new_item_dict, reply_text)
+        split_new = decompose_compound_item(
+            new_item_dict,
+            new_it.sub_requirements,
+            reply_text,
+            reply_label,
+            ts,
+        )
+        for s_new in split_new:
+            s_new["id"] = st.session_state.next_id
+            st.session_state.next_id += 1
+            updated_list.append(s_new)
 
-    reply_num = len(st.session_state.reply_records) + 1
+    st.session_state.brief_items = updated_list
     st.session_state.reply_records.append(
         {
-            "label": f"Client Reply #{reply_num}",
+            "label": reply_label,
             "timestamp": ts,
             "content": reply_text,
         }
     )
 
+    st.session_state.project_summary = recompute_project_summary(
+        res.updated_project_summary, updated_list
+    )
     st.session_state.deliverables = list(res.updated_deliverables)
+    st.session_state.client_inputs = list(res.updated_client_inputs)
     st.session_state.followup_msg_input = res.client_followup_message
     sync_generated_outputs()
     st.session_state.last_error_tb = ""
@@ -665,11 +1188,6 @@ def generate_next_sample_reply() -> str:
 You are roleplaying as the client ("Alex Mercer") writing a follow-up reply to freelancer "Shaurya" on an ongoing project.
 Generate a realistic next client reply that builds directly on what was already said in previous replies and addresses the current Pending, Unclear, and Missing items caught by the app.
 
-Guidelines:
-- Give concrete answers or deliver promised credentials/approvals for most of the open Pending, Unclear, and Missing items so they can move toward Confirmed.
-- Leave 1 item slightly tentative/pending OR introduce 1 realistic new detail/blocker so the re-analyzer has meaningful scope updates to audit.
-- Keep the tone natural, helpful, and consistent with the prior thread.
-
 Project Summary: {st.session_state.project_summary}
 
 Previous Client Replies:
@@ -697,7 +1215,6 @@ def generate_targeted_followup(target_items: list[dict]):
     prompt = f"""
 You are a freelance project manager writing a clear, polite, structured follow-up email/message to a client.
 Write a message that asks ONLY about the specific Pending / Unclear / Missing items listed below.
-Group or number the questions clearly so they are easy for the client to answer quickly. Do not mention unrelated items.
 
 Project Summary: {st.session_state.project_summary}
 
@@ -724,7 +1241,7 @@ def open_json_loader_dialog():
         "Paste JSON snapshot:",
         value=default_paste,
         height=240,
-        placeholder='{\n  "schema_version": "2.0",\n  "project_summary": "...",\n  ...\n}',
+        placeholder='{\n  "schema_version": "3.0",\n  "project_summary": "...",\n  ...\n}',
     )
 
     c_load, c_cancel = st.columns(2)
@@ -748,8 +1265,9 @@ def render_locked_message(record: dict, key_prefix: str):
     with title_col:
         st.markdown(f"**{record['label']}**")
     with ts_col:
+        safe_ts = html.escape(str(record["timestamp"]), quote=True)
         st.markdown(
-            f'<div class="thread-ts">{record["timestamp"]}</div>',
+            f'<div class="thread-ts">{safe_ts}</div>',
             unsafe_allow_html=True,
         )
 
@@ -765,20 +1283,51 @@ def render_locked_message(record: dict, key_prefix: str):
 
 
 def render_scope_card(it: dict, sec_class: str, badge_class: str, icon: str):
-    res_block = (
-        f'<div class="meta-line"><strong>Latest Update:</strong> {it["resolution"]}</div>'
-        if it.get("resolution")
-        else ""
-    )
-    q_block = (
-        f'<div class="meta-line"><strong>Question to Ask:</strong> {it["question"]}</div>'
-        if it.get("question") and it["status"] != "Confirmed"
-        else ""
-    )
+    safe_title = html.escape(str(it.get("title", "")), quote=True)
+    safe_quote = html.escape(str(it.get("quote", "")), quote=True)
+    safe_reason = html.escape(str(it.get("reason", "")), quote=True)
+
+    initial_q_block = ""
+    if it.get("initial_quote") and it["initial_quote"] != it["quote"]:
+        safe_init_q = html.escape(str(it["initial_quote"]), quote=True)
+        initial_q_block = f'<div class="meta-line"><strong>Initial Request Quote:</strong> "{safe_init_q}"</div>'
+
+    res_quote_block = ""
+    if it.get("resolution_quote") and it["resolution_quote"] != it["quote"]:
+        safe_src = html.escape(
+            str(it.get("resolution_source") or "Client Reply"), quote=True
+        )
+        safe_res_q = html.escape(str(it["resolution_quote"]), quote=True)
+        res_quote_block = (
+            f'<div class="reply-quote">'
+            f'<strong>Clarifying Quote ({safe_src}):</strong> "{safe_res_q}"'
+            f"</div>"
+        )
+
+    res_block = ""
+    if it.get("resolution"):
+        safe_res = html.escape(str(it["resolution"]), quote=True)
+        res_block = (
+            f'<div class="meta-line"><strong>Latest Update:</strong> {safe_res}</div>'
+        )
+
+    q_block = ""
+    if (
+        it.get("question")
+        and it["status"] != "Confirmed"
+        and not it.get("is_future_possibility")
+    ):
+        safe_q = html.escape(str(it["question"]), quote=True)
+        q_block = (
+            f'<div class="meta-line"><strong>Question to Ask:</strong> {safe_q}</div>'
+        )
+
     card_html = (
         f'<div class="{sec_class}">'
-        f'<span class="{badge_class}">{icon} {it["title"]}</span>'
-        f'<div class="quote-text">"{it["quote"]}" — {it["reason"]}</div>'
+        f'<span class="{badge_class}">{icon} {safe_title}</span>'
+        f'<div class="quote-text">"{safe_quote}" — {safe_reason}</div>'
+        f"{initial_q_block}"
+        f"{res_quote_block}"
         f"{res_block}"
         f"{q_block}"
         f"</div>"
@@ -804,6 +1353,7 @@ def reset_workspace():
     st.session_state.reply_records = []
     st.session_state.brief_items = []
     st.session_state.deliverables = []
+    st.session_state.client_inputs = []
     st.session_state.next_id = 1
 
 
@@ -918,18 +1468,17 @@ with col_out:
             "Paste a vague client request on the left (or click **Load Sample Request** / **Load JSON Snapshot**) to generate your structured brief."
         )
     else:
-        confirmed_items = [
-            i for i in st.session_state.brief_items if i["status"] == "Confirmed"
+        active_items = [
+            i
+            for i in st.session_state.brief_items
+            if not i.get("is_future_possibility")
         ]
-        pending_items = [
-            i for i in st.session_state.brief_items if i["status"] == "Pending"
-        ]
-        unclear_items = [
-            i for i in st.session_state.brief_items if i["status"] == "Unclear"
-        ]
-        missing_items = [
-            i for i in st.session_state.brief_items if i["status"] == "Missing"
-        ]
+        future_items = get_future_possibility_items()
+
+        confirmed_items = [i for i in active_items if i["status"] == "Confirmed"]
+        pending_items = [i for i in active_items if i["status"] == "Pending"]
+        unclear_items = [i for i in active_items if i["status"] == "Unclear"]
+        missing_items = [i for i in active_items if i["status"] == "Missing"]
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("✅ Confirmed", len(confirmed_items))
@@ -980,13 +1529,24 @@ with col_out:
         for it in missing_items:
             render_scope_card(it, "card-missing", "badge-missing", "🚨")
 
+        # Section 5: Future / Conditional Possibilities (Purple)
+        if future_items:
+            st.markdown(
+                f'<div class="sec-future"><strong>🔮 Future / Conditional Scope ({len(future_items)})</strong></div>',
+                unsafe_allow_html=True,
+            )
+            for f_it in future_items:
+                render_scope_card(f_it, "card-future", "badge-future", "🔮")
+
         # Section 3 (UI): Open Issues Checklist + Targeted Reply Generator
         st.divider()
         st.subheader("3. Pending, Unclear & Missing Issues Checklist")
-        open_problems = pending_items + unclear_items + missing_items
+        open_problems = get_open_problem_items()
 
         if not open_problems:
-            st.success("All Pending, Unclear, and Missing items have been resolved!")
+            st.success(
+                "All active Pending, Unclear, and Missing items have been resolved!"
+            )
         else:
             st.caption(
                 "Check off items you want to include in a targeted client reply:"
