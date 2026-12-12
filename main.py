@@ -67,6 +67,48 @@ st.markdown(
 .meta-line       { margin-top: 6px; font-size: 0.92rem; }
 .reply-quote     { margin-top: 6px; font-size: 0.92rem; font-style: italic; opacity: 0.95; }
 .thread-ts       { text-align: right; font-size: 0.78rem; opacity: 0.68; margin-bottom: 4px; }
+
+.flow-box {
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    background: rgba(148, 163, 184, 0.08);
+    border-radius: 10px;
+    padding: 16px;
+    height: 100%;
+}
+.flow-step {
+    font-size: 0.78rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: #3b82f6;
+    margin-bottom: 6px;
+}
+.flow-title {
+    font-size: 1.05rem;
+    font-weight: 700;
+    margin-bottom: 8px;
+}
+.flow-desc {
+    font-size: 0.9rem;
+    opacity: 0.9;
+    line-height: 1.45;
+}
+.flow-arrow {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 100%;
+    min-height: 110px;
+    font-size: 1.8rem;
+    font-weight: 700;
+    color: #64748b;
+}
+.hero-sub {
+    font-size: 1.02rem;
+    opacity: 0.88;
+    margin-top: -4px;
+    margin-bottom: 14px;
+}
 </style>""",
     unsafe_allow_html=True,
 )
@@ -257,7 +299,6 @@ def verify_verbatim_quote(quote: str, source_text: str) -> tuple[bool, str]:
     if q in source_text:
         return True, q
 
-    # Try whitespace-flexible & smart-quote normalized regex match against source_text
     norm_q = _normalize_for_match(q)
     tokens = [re.escape(tok) for tok in norm_q.split()]
     if tokens:
@@ -491,7 +532,6 @@ def apply_deterministic_guardrails(it_dict: dict, source_text: str) -> dict:
                 f"{it_dict['reason']} [Auto-Audit: Downgraded from Confirmed because evidence quote was not verbatim in message.]"
             )
 
-    # Conditional / Future check
     if it_dict.get("is_future_possibility") or is_conditional_or_future(
         canonical_quote
     ):
@@ -499,7 +539,6 @@ def apply_deterministic_guardrails(it_dict: dict, source_text: str) -> dict:
         it_dict["question"] = None
         return it_dict
 
-    # Access-stage state machine enforcement
     detected_stage = classify_access_stage(canonical_quote, it_dict.get("title", ""))
     model_stage = it_dict.get("access_stage", "not_applicable")
     effective_stage = (
@@ -526,7 +565,6 @@ def apply_deterministic_guardrails(it_dict: dict, source_text: str) -> dict:
             )
         return it_dict
 
-    # Pending blocker regex check
     if it_dict["status"] == "Confirmed" and any(
         re.search(p, canonical_quote, flags=re.IGNORECASE)
         for p in PENDING_BLOCKER_PATTERNS
@@ -553,15 +591,9 @@ def decompose_compound_item(
     source_label: str,
     ts: str,
 ) -> list[dict]:
-    """
-    Deterministically splits a compound item into atomic requirements when:
-    - Gemini returned distinct sub_requirements (e.g., measurable SLA + vague UX + missing specs), OR
-    - Regex detects both a measurable performance metric and vague UX wording inside the same item.
-    """
     if base_item.get("is_future_possibility"):
         return [base_item]
 
-    # Case A: Structured sub_requirements provided with mixed concrete vs. vague/missing specs
     if len(sub_specs) >= 2:
         has_concrete = any(
             s.is_measurable_or_concrete and not s.is_missing_detail for s in sub_specs
@@ -613,7 +645,6 @@ def decompose_compound_item(
                 atomic_items.append(apply_deterministic_guardrails(child, source_text))
             return atomic_items
 
-    # Case B: Regex fallback — single Confirmed item contains BOTH a measurable metric AND vague UX language
     q_text = base_item.get("quote", "")
     if (
         base_item["status"] == "Confirmed"
@@ -654,10 +685,6 @@ def decompose_compound_item(
 
 
 def recompute_project_summary(model_summary: str, items: list[dict]) -> str:
-    """
-    Ensures project_summary always reflects latest Confirmed items and never lags behind
-    status/budget/deadline updates.
-    """
     base = (model_summary or "").strip()
     confirmed = [
         it
@@ -684,7 +711,7 @@ def recompute_project_summary(model_summary: str, items: list[dict]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 4. Sample Data for 1-Click Judge Demo
+# 4. Sample & Pre-Analyzed Example Data
 # ---------------------------------------------------------------------------
 SAMPLE_INITIAL_REQUEST = """Subject: Quick updates & next steps for the platform
 
@@ -713,6 +740,146 @@ Thanks for the fast turnaround! Here are the answers so you can get moving:
 Best,
 Alex Mercer"""
 
+PREANALYZED_EXAMPLE_REQUEST = """Subject: Revamp our client portal & billing status view
+
+Hi Shaurya,
+
+We want to refresh our client portal before next month's rollout so clients can check invoice status, download receipts, and message their account manager in one place. Right now the portal feels dated and clunky, and mobile users complain it's slow.
+
+We'd also like automated payment reminders if possible, though we can hold off on custom reporting exports until Phase 2 if budget gets tight. Let me know what's unclear or missing before we start!"""
+
+
+def build_preanalyzed_example_bundle() -> dict:
+    ts = "2026-12-12 09:00"
+    items = [
+        {
+            "id": 1,
+            "title": "Invoice Status & Receipts",
+            "status": "Confirmed",
+            "access_stage": "not_applicable",
+            "quote": "check invoice status, download receipts",
+            "initial_quote": "check invoice status, download receipts",
+            "quote_verified": True,
+            "reason": "Client explicitly requested viewing invoice statuses and downloading receipts inside the portal.",
+            "question": None,
+            "is_future_possibility": False,
+            "resolution": "",
+            "resolution_source": "",
+            "resolution_quote": "",
+            "history": [
+                f"[{ts}] Initial extraction as Confirmed (Explicit feature scope stated in request)."
+            ],
+        },
+        {
+            "id": 2,
+            "title": "Staging & Billing API Access",
+            "status": "Pending",
+            "access_stage": "invitation_sent",
+            "quote": "check invoice status, download receipts",
+            "initial_quote": "check invoice status, download receipts",
+            "quote_verified": True,
+            "reason": "Staging environment, test billing data, and account manager inbox details have not been shared yet.",
+            "question": "Can you share staging access, sample invoice/receipt records, and confirm which inbox handles account manager messages?",
+            "is_future_possibility": False,
+            "resolution": "",
+            "resolution_source": "",
+            "resolution_quote": "",
+            "history": [
+                f"[{ts}] Initial extraction as Pending (Awaiting staging credentials and sample data)."
+            ],
+        },
+        {
+            "id": 3,
+            "title": "Dated & Clunky UI + Slow Mobile",
+            "status": "Unclear",
+            "access_stage": "not_applicable",
+            "quote": "feels dated and clunky, and mobile users complain it's slow.",
+            "initial_quote": "feels dated and clunky, and mobile users complain it's slow.",
+            "quote_verified": True,
+            "reason": "Subjective complaints ('dated', 'clunky', 'slow') lack concrete target viewports, design references, or page-load benchmarks.",
+            "question": "What target load time (e.g., <2s) and key screens/devices should we prioritize first?",
+            "is_future_possibility": False,
+            "resolution": "",
+            "resolution_source": "",
+            "resolution_quote": "",
+            "history": [
+                f"[{ts}] Initial extraction as Unclear (Vague UX and performance phrasing without measurable targets)."
+            ],
+        },
+        {
+            "id": 4,
+            "title": "Rollout Deadline & Budget",
+            "status": "Missing",
+            "access_stage": "not_applicable",
+            "quote": "Not mentioned in request",
+            "initial_quote": "Not mentioned in request",
+            "quote_verified": True,
+            "reason": "The request mentions 'next month's rollout' but specifies no exact launch date, milestone dates, or sprint budget.",
+            "question": "What is the exact target rollout date, and do you have a fixed budget or rate cap for this sprint?",
+            "is_future_possibility": False,
+            "resolution": "",
+            "resolution_source": "",
+            "resolution_quote": "",
+            "history": [
+                f"[{ts}] Initial extraction as Missing (Exact deadline and budget not stated in request)."
+            ],
+        },
+        {
+            "id": 5,
+            "title": "Custom Reporting Exports",
+            "status": "Unclear",
+            "access_stage": "not_applicable",
+            "quote": "hold off on custom reporting exports until Phase 2 if budget gets tight.",
+            "initial_quote": "hold off on custom reporting exports until Phase 2 if budget gets tight.",
+            "quote_verified": True,
+            "reason": "Marked as conditional/Phase 2 depending on budget—excluded from core Round/Sprint 1 scope until approved.",
+            "question": None,
+            "is_future_possibility": True,
+            "resolution": "",
+            "resolution_source": "",
+            "resolution_quote": "",
+            "history": [
+                f"[{ts}] Initial extraction as Future / Conditional Scope (Conditional Phase 2 item)."
+            ],
+        },
+    ]
+    summary = (
+        "Refresh the client portal so users can view invoice statuses, download receipts, "
+        "and message their account manager ahead of rollout. "
+        "(Confirmed: Invoice Status & Receipts. Pending: Staging & Billing API Access.)"
+    )
+    deliverables = [
+        "Updated client portal UI with invoice status view and receipt download",
+        "Account manager messaging panel in portal",
+        "Mobile layout and performance improvements",
+    ]
+    client_inputs = [
+        "Staging environment access and test billing/receipt records",
+        "Account manager routing rules / support inbox details",
+        "Exact rollout target date and approved budget",
+    ]
+    followup = (
+        "Hi there,\n\n"
+        "Thanks for sharing the portal goals! Before we lock scope and start building, could you clarify:\n"
+        "1. Timeline & Budget: What is your exact target launch date next month, and what budget range are we working with?\n"
+        "2. Speed & UI Priorities: What load-time target (e.g., under 2s) and top screens matter most for mobile users?\n"
+        "3. Access & Routing: Can you share staging access, sample receipts, and where account manager messages should go?\n\n"
+        "Best,\nShaurya"
+    )
+    return {
+        "project_summary": summary,
+        "original_request_record": {
+            "label": "Example Client Request",
+            "timestamp": ts,
+            "content": PREANALYZED_EXAMPLE_REQUEST,
+        },
+        "reply_records": [],
+        "brief_items": items,
+        "deliverables": deliverables,
+        "client_inputs": client_inputs,
+        "followup_msg_input": followup,
+    }
+
 
 # ---------------------------------------------------------------------------
 # 5. Session State, JSON Snapshot & Helper Builders
@@ -723,6 +890,7 @@ def now_ts() -> str:
 
 def init_state():
     defaults = {
+        "active_view": "home",  # "home" | "analyze" | "example"
         "raw_request_input": "",
         "reply_text_input": "",
         "original_request_record": None,
@@ -766,15 +934,20 @@ def get_future_possibility_items() -> list[dict]:
     ]
 
 
-def build_markdown_brief() -> str:
+def build_markdown_brief_from_data(
+    summary: str,
+    items: list[dict],
+    deliverables: list[str],
+    client_inputs: list[str],
+) -> str:
     lines = ["# Project Scope & Draft Brief", ""]
-    if st.session_state.project_summary:
-        lines += [f"**Summary:** {st.session_state.project_summary}", ""]
+    if summary:
+        lines += [f"**Summary:** {summary}", ""]
 
     for status in ("Confirmed", "Pending", "Unclear", "Missing"):
         group = [
             it
-            for it in st.session_state.brief_items
+            for it in items
             if not it.get("is_future_possibility") and it["status"] == status
         ]
         lines.append(f"## {status} ({len(group)})")
@@ -789,7 +962,7 @@ def build_markdown_brief() -> str:
                 lines.append(f"  - *Latest Update:* {it['resolution']}")
         lines.append("")
 
-    future_items = get_future_possibility_items()
+    future_items = [it for it in items if it.get("is_future_possibility")]
     lines.append(f"## Future / Conditional Possibilities ({len(future_items)})")
     if not future_items:
         lines.append("- None")
@@ -798,7 +971,12 @@ def build_markdown_brief() -> str:
         lines.append(f'  - *Quote:* "{f_it["quote"]}"')
     lines.append("")
 
-    open_probs = get_open_problem_items()
+    open_probs = [
+        it
+        for it in items
+        if not it.get("is_future_possibility")
+        and it["status"] in ("Pending", "Unclear", "Missing")
+    ]
     lines.append("## Open Pending, Unclear & Missing Items")
     if not open_probs:
         lines.append("- None! All active scope items confirmed and unblocked.")
@@ -808,20 +986,29 @@ def build_markdown_brief() -> str:
     lines.append("")
 
     lines.append("## Developer Deliverables Checklist")
-    if not st.session_state.deliverables:
+    if not deliverables:
         lines.append("- None")
-    for d in st.session_state.deliverables:
+    for d in deliverables:
         lines.append(f"- [ ] {d}")
     lines.append("")
 
     lines.append("## Client-Provided Inputs & Dependencies")
-    if not st.session_state.client_inputs:
+    if not client_inputs:
         lines.append("- None")
-    for c_in in st.session_state.client_inputs:
+    for c_in in client_inputs:
         lines.append(f"- [ ] {c_in}")
     lines.append("")
 
     return "\n".join(lines)
+
+
+def build_markdown_brief() -> str:
+    return build_markdown_brief_from_data(
+        st.session_state.project_summary,
+        st.session_state.brief_items,
+        st.session_state.deliverables,
+        st.session_state.client_inputs,
+    )
 
 
 def build_json_snapshot() -> str:
@@ -872,6 +1059,21 @@ def load_json_snapshot(raw_json: str):
     st.session_state.next_id = max(int(data.get("next_id") or 1), max_existing_id + 1)
     st.session_state.json_snapshot_text = build_json_snapshot()
     st.session_state.last_error_tb = ""
+
+
+def load_preanalyzed_example_into_workspace():
+    bundle = build_preanalyzed_example_bundle()
+    st.session_state.original_request_record = bundle["original_request_record"]
+    st.session_state.reply_records = []
+    st.session_state.project_summary = bundle["project_summary"]
+    st.session_state.brief_items = bundle["brief_items"]
+    st.session_state.deliverables = bundle["deliverables"]
+    st.session_state.client_inputs = bundle["client_inputs"]
+    st.session_state.followup_msg_input = bundle["followup_msg_input"]
+    st.session_state.next_id = len(bundle["brief_items"]) + 1
+    sync_generated_outputs()
+    st.session_state.last_error_tb = ""
+    st.session_state.active_view = "analyze"
 
 
 # ---------------------------------------------------------------------------
@@ -1017,11 +1219,9 @@ Existing Brief Items:
         if upd.is_future_possibility is not None:
             it["is_future_possibility"] = bool(upd.is_future_possibility)
 
-        # Lock Confirmed unless explicitly contradicted
         if old_status == "Confirmed" and not upd.contradicts_prior_confirmation:
             new_status = "Confirmed"
 
-        # Deterministic access-stage enforcement
         if has_reply_quote:
             det_stage = classify_access_stage(ev_quote, it["title"])
             eff_stage = det_stage if det_stage != "not_applicable" else upd.access_stage
@@ -1039,7 +1239,6 @@ Existing Brief Items:
         ):
             new_status = "Pending"
 
-        # Pending blocker check on reply quote
         if (
             not it.get("is_future_possibility")
             and new_status == "Confirmed"
@@ -1067,7 +1266,6 @@ Existing Brief Items:
         )
 
         if has_reply_quote:
-            # Synchronize active evidence quote & reason so stale initial text never persists
             it["quote"] = ev_quote
             it["quote_verified"] = verified_ev
             it["resolution_source"] = reply_label
@@ -1090,7 +1288,6 @@ Existing Brief Items:
                     f"[{ts}] Updated in {reply_label} ({new_status}): {upd.resolution_note}{quote_log}"
                 )
 
-        # Decompose if reply split a compound requirement into measurable + vague/missing parts
         split_result = decompose_compound_item(
             it,
             upd.decomposed_sub_items,
@@ -1256,6 +1453,7 @@ def open_json_loader_dialog():
         else:
             try:
                 load_json_snapshot(pasted_json)
+                st.session_state.active_view = "analyze"
                 st.rerun()
             except Exception as exc:
                 st.error(f"Could not load JSON: {exc}")
@@ -1285,7 +1483,7 @@ def render_locked_message(record: dict, key_prefix: str):
         )
 
 
-def render_scope_card(it: dict, sec_class: str, badge_class: str, icon: str):
+def render_scope_card(it: dict, sec_class: str, badge_class: str, icon: str, key_suffix: str = ""):
     safe_title = html.escape(str(it.get("title", "")), quote=True)
     safe_quote = html.escape(str(it.get("quote", "")), quote=True)
     safe_reason = html.escape(str(it.get("reason", "")), quote=True)
@@ -1341,6 +1539,73 @@ def render_scope_card(it: dict, sec_class: str, badge_class: str, icon: str):
             st.markdown(f"- `{h}`")
 
 
+def render_analyzed_brief_board(
+    summary: str,
+    items: list[dict],
+    key_prefix: str = "live",
+):
+    active_items = [i for i in items if not i.get("is_future_possibility")]
+    future_items = [i for i in items if i.get("is_future_possibility")]
+
+    confirmed_items = [i for i in active_items if i["status"] == "Confirmed"]
+    pending_items = [i for i in active_items if i["status"] == "Pending"]
+    unclear_items = [i for i in active_items if i["status"] == "Unclear"]
+    missing_items = [i for i in active_items if i["status"] == "Missing"]
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("✅ Confirmed", len(confirmed_items))
+    m2.metric("⏳ Pending", len(pending_items))
+    m3.metric("⚠️ Unclear", len(unclear_items))
+    m4.metric("🚨 Missing", len(missing_items))
+
+    if summary:
+        st.markdown(f"**Project Summary:** {summary}")
+
+    st.markdown(
+        f'<div class="sec-confirmed"><strong>✅ Confirmed ({len(confirmed_items)})</strong></div>',
+        unsafe_allow_html=True,
+    )
+    if not confirmed_items:
+        st.caption("No confirmed items yet.")
+    for idx, it in enumerate(confirmed_items):
+        render_scope_card(it, "card-confirmed", "badge-confirmed", "✅", f"{key_prefix}_c_{idx}")
+
+    st.markdown(
+        f'<div class="sec-pending"><strong>⏳ Pending ({len(pending_items)})</strong></div>',
+        unsafe_allow_html=True,
+    )
+    if not pending_items:
+        st.caption("No pending dependencies or awaiting approvals right now.")
+    for idx, it in enumerate(pending_items):
+        render_scope_card(it, "card-pending", "badge-pending", "⏳", f"{key_prefix}_p_{idx}")
+
+    st.markdown(
+        f'<div class="sec-unclear"><strong>⚠️ Unclear ({len(unclear_items)})</strong></div>',
+        unsafe_allow_html=True,
+    )
+    if not unclear_items:
+        st.caption("No unclear items right now.")
+    for idx, it in enumerate(unclear_items):
+        render_scope_card(it, "card-unclear", "badge-unclear", "⚠️", f"{key_prefix}_u_{idx}")
+
+    st.markdown(
+        f'<div class="sec-missing"><strong>🚨 Missing ({len(missing_items)})</strong></div>',
+        unsafe_allow_html=True,
+    )
+    if not missing_items:
+        st.caption("No missing items right now.")
+    for idx, it in enumerate(missing_items):
+        render_scope_card(it, "card-missing", "badge-missing", "🚨", f"{key_prefix}_m_{idx}")
+
+    if future_items:
+        st.markdown(
+            f'<div class="sec-future"><strong>🔮 Future / Conditional Scope ({len(future_items)})</strong></div>',
+            unsafe_allow_html=True,
+        )
+        for idx, f_it in enumerate(future_items):
+            render_scope_card(f_it, "card-future", "badge-future", "🔮", f"{key_prefix}_f_{idx}")
+
+
 def reset_workspace():
     for k in (
         "raw_request_input",
@@ -1361,305 +1626,376 @@ def reset_workspace():
 
 
 # ---------------------------------------------------------------------------
-# 7. UI Layout
+# 7. Top Navigation Bar (Home / Analyze Request / Example Brief)
 # ---------------------------------------------------------------------------
-st.title("📋 BriefReady — Turn Vague Client Requests into Clear Briefs")
-st.caption(
-    "Audit scope ambiguity, track pending dependencies, select open issues for targeted client replies, and log iterative revisions."
-)
+nav_home, nav_analyze, nav_example, nav_spacer = st.columns([1.1, 1.5, 1.5, 4.9])
 
-col_in, col_out = st.columns([1, 1.35], gap="large")
+if nav_home.button(
+    "🏠 Home",
+    type="primary" if st.session_state.active_view == "home" else "secondary",
+    use_container_width=True,
+):
+    st.session_state.active_view = "home"
+    st.rerun()
 
-with col_in:
-    st.subheader("1. Client Request")
+if nav_analyze.button(
+    "🔍 Analyze Request",
+    type="primary" if st.session_state.active_view == "analyze" else "secondary",
+    use_container_width=True,
+):
+    st.session_state.active_view = "analyze"
+    st.rerun()
 
-    if st.session_state.original_request_record is None:
-        b1, b2, b3 = st.columns(3)
-        if b1.button("Load Sample Request", use_container_width=True):
-            st.session_state.raw_request_input = SAMPLE_INITIAL_REQUEST
+if nav_example.button(
+    "📌 Example Brief",
+    type="primary" if st.session_state.active_view == "example" else "secondary",
+    use_container_width=True,
+):
+    st.session_state.active_view = "example"
+    st.rerun()
+
+st.divider()
+
+
+# ---------------------------------------------------------------------------
+# 8. Views: Home | Analyze Request | Example Brief
+# ---------------------------------------------------------------------------
+if st.session_state.active_view == "home":
+    st.title("📋 BriefReady — Turn Vague Client Requests into Clear Briefs")
+    st.markdown(
+        '<div class="hero-sub">Audit scope ambiguity, separate blockers from confirmed specs, generate targeted client questions, and re-audit replies without losing history.</div>',
+        unsafe_allow_html=True,
+    )
+
+    cta1, cta2, cta_pad = st.columns([1.4, 1.7, 3.9])
+    if cta1.button("🚀 Analyze Request", type="primary", use_container_width=True):
+        st.session_state.active_view = "analyze"
+        st.rerun()
+    if cta2.button("👀 View Analyzed Example", use_container_width=True):
+        st.session_state.active_view = "example"
+        st.rerun()
+
+    st.markdown("### How BriefReady Works")
+    s1, a1, s2, a2, s3 = st.columns([3, 0.55, 3, 0.55, 3])
+
+    with s1:
+        st.markdown(
+            """<div class="flow-box">
+                <div class="flow-step">Step 1</div>
+                <div class="flow-title">Paste or Load Request</div>
+                <div class="flow-desc">Drop in a messy client email, chat message, or project brief—or start from a sample/example case.</div>
+            </div>""",
+            unsafe_allow_html=True,
+        )
+    with a1:
+        st.markdown('<div class="flow-arrow">→</div>', unsafe_allow_html=True)
+
+    with s2:
+        st.markdown(
+            """<div class="flow-box">
+                <div class="flow-step">Step 2</div>
+                <div class="flow-title">Audit & Classify Scope</div>
+                <div class="flow-desc">Items are split into Confirmed, Pending, Unclear, Missing, and Future/Conditional scope with quote evidence.</div>
+            </div>""",
+            unsafe_allow_html=True,
+        )
+    with a2:
+        st.markdown('<div class="flow-arrow">→</div>', unsafe_allow_html=True)
+
+    with s3:
+        st.markdown(
+            """<div class="flow-box">
+                <div class="flow-step">Step 3</div>
+                <div class="flow-title">Ask & Re-Audit Replies</div>
+                <div class="flow-desc">Generate targeted questions for open items, paste client replies, and export an updated brief or JSON snapshot.</div>
+            </div>""",
+            unsafe_allow_html=True,
+        )
+
+
+elif st.session_state.active_view == "example":
+    ex_bundle = build_preanalyzed_example_bundle()
+
+    head_l, head_r = st.columns([3.5, 1.5])
+    with head_l:
+        st.title("📌 Analyzed Example Brief")
+        st.caption(
+            "Pre-analyzed sample showing how BriefReady breaks down a vague client portal request into structured scope buckets."
+        )
+    with head_r:
+        st.write("")
+        if st.button("Open in Analyzer", type="primary", use_container_width=True):
+            load_preanalyzed_example_into_workspace()
             st.rerun()
-        if b2.button("Load JSON Snapshot", use_container_width=True):
-            open_json_loader_dialog()
-        if b3.button("Reset Workspace", use_container_width=True):
-            reset_workspace()
-            st.rerun()
 
+    ex_left, ex_right = st.columns([1, 1.35], gap="large")
+
+    with ex_left:
+        st.subheader("Sample Client Request")
         st.text_area(
-            "Paste raw client email, chat, or brief:",
-            key="raw_request_input",
-            height=190,
-            placeholder="e.g., Hey, can you make our landing page look modern and fast by next week?",
+            "Example client message",
+            value=ex_bundle["original_request_record"]["content"],
+            height=220,
+            disabled=True,
+            label_visibility="collapsed",
         )
 
-        if st.button("Analyze Request", type="primary", use_container_width=True):
-            if not st.session_state.raw_request_input.strip():
-                st.warning(
-                    "Paste a client request or click 'Load Sample Request' first."
-                )
-            else:
-                with st.spinner("Auditing scope, quotes, and missing decisions..."):
-                    try:
-                        run_initial_analysis(st.session_state.raw_request_input)
-                        st.rerun()
-                    except Exception as e:
-                        st.session_state.last_error_tb = traceback.format_exc()
-                        st.error(f"Analysis failed: {e}")
-    else:
-        top_c1, top_c2 = st.columns(2)
-        if top_c1.button("Load JSON Snapshot", use_container_width=True):
-            open_json_loader_dialog()
-        if top_c2.button("Reset Workspace", use_container_width=True):
-            reset_workspace()
-            st.rerun()
+        st.subheader("Draft Follow-Up Questions")
+        st.code(ex_bundle["followup_msg_input"], language="markdown")
 
-        render_locked_message(st.session_state.original_request_record, "orig_req")
-        for idx, rep in enumerate(st.session_state.reply_records):
-            render_locked_message(rep, f"reply_{idx}")
-
-    if st.session_state.last_error_tb:
-        with st.expander("Show Error Traceback"):
-            st.code(st.session_state.last_error_tb)
-
-    if st.session_state.brief_items:
-        st.divider()
-        st.subheader("2. Client Reply Re-Analyzer")
-        sample_reply_label = (
-            "Generate Updated Sample Reply"
-            if st.session_state.reply_records
-            else "Load Sample Client Reply"
+        st.subheader("Draft Markdown Brief")
+        st.code(
+            build_markdown_brief_from_data(
+                ex_bundle["project_summary"],
+                ex_bundle["brief_items"],
+                ex_bundle["deliverables"],
+                ex_bundle["client_inputs"],
+            ),
+            language="markdown",
         )
-        if st.button(sample_reply_label, use_container_width=True):
-            if not st.session_state.reply_records:
-                st.session_state.reply_text_input = SAMPLE_CLIENT_REPLY
+
+    with ex_right:
+        st.subheader("Analyzed Scope Breakdown")
+        render_analyzed_brief_board(
+            ex_bundle["project_summary"],
+            ex_bundle["brief_items"],
+            key_prefix="example",
+        )
+
+
+else:
+    # Active View: "analyze"
+    st.title("📋 BriefReady — Analyze Client Request")
+    st.caption(
+        "Audit scope ambiguity, track pending dependencies, select open issues for targeted client replies, and log iterative revisions."
+    )
+
+    col_in, col_out = st.columns([1, 1.35], gap="large")
+
+    with col_in:
+        st.subheader("1. Client Request")
+
+        if st.session_state.original_request_record is None:
+            b1, b2, b3 = st.columns(3)
+            if b1.button("Load Sample Request", use_container_width=True):
+                st.session_state.raw_request_input = SAMPLE_INITIAL_REQUEST
                 st.rerun()
-            else:
-                with st.spinner(
-                    "Drafting a follow-up client reply based on prior replies & open items..."
-                ):
-                    try:
-                        st.session_state.reply_text_input = generate_next_sample_reply()
-                        st.rerun()
-                    except Exception as e:
-                        st.session_state.last_error_tb = traceback.format_exc()
-                        st.error(f"Failed to generate sample reply: {e}")
+            if b2.button("Load JSON Snapshot", use_container_width=True):
+                open_json_loader_dialog()
+            if b3.button("Reset Workspace", use_container_width=True):
+                reset_workspace()
+                st.rerun()
 
-        st.text_area(
-            "Paste client's reply to re-audit scope & catch new ambiguities:",
-            key="reply_text_input",
-            height=190,
-            placeholder="Paste client answers here...",
-        )
-        if st.button(
-            "Re-Analyze with Client Reply", type="primary", use_container_width=True
-        ):
-            if not st.session_state.reply_text_input.strip():
-                st.warning("Paste a client reply first.")
-            else:
-                with st.spinner(
-                    "Re-auditing existing items & scanning reply for new scope/blockers..."
-                ):
-                    try:
-                        run_reply_reanalysis(st.session_state.reply_text_input)
-                        st.rerun()
-                    except Exception as e:
-                        st.session_state.last_error_tb = traceback.format_exc()
-                        st.error(f"Re-analysis failed: {e}")
-
-with col_out:
-    if not st.session_state.brief_items:
-        st.info(
-            "Paste a vague client request on the left (or click **Load Sample Request** / **Load JSON Snapshot**) to generate your structured brief."
-        )
-    else:
-        active_items = [
-            i
-            for i in st.session_state.brief_items
-            if not i.get("is_future_possibility")
-        ]
-        future_items = get_future_possibility_items()
-
-        confirmed_items = [i for i in active_items if i["status"] == "Confirmed"]
-        pending_items = [i for i in active_items if i["status"] == "Pending"]
-        unclear_items = [i for i in active_items if i["status"] == "Unclear"]
-        missing_items = [i for i in active_items if i["status"] == "Missing"]
-
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("✅ Confirmed", len(confirmed_items))
-        m2.metric("⏳ Pending", len(pending_items))
-        m3.metric("⚠️ Unclear", len(unclear_items))
-        m4.metric("🚨 Missing", len(missing_items))
-
-        if st.session_state.project_summary:
-            st.markdown(f"**Project Summary:** {st.session_state.project_summary}")
-
-        # Section 1: Confirmed (Green)
-        st.markdown(
-            f'<div class="sec-confirmed"><strong>✅ Confirmed ({len(confirmed_items)})</strong></div>',
-            unsafe_allow_html=True,
-        )
-        if not confirmed_items:
-            st.caption("No confirmed items yet.")
-        for it in confirmed_items:
-            render_scope_card(it, "card-confirmed", "badge-confirmed", "✅")
-
-        # Section 2: Pending (Blue)
-        st.markdown(
-            f'<div class="sec-pending"><strong>⏳ Pending ({len(pending_items)})</strong></div>',
-            unsafe_allow_html=True,
-        )
-        if not pending_items:
-            st.caption("No pending dependencies or awaiting approvals right now.")
-        for it in pending_items:
-            render_scope_card(it, "card-pending", "badge-pending", "⏳")
-
-        # Section 3: Unclear (Amber)
-        st.markdown(
-            f'<div class="sec-unclear"><strong>⚠️ Unclear ({len(unclear_items)})</strong></div>',
-            unsafe_allow_html=True,
-        )
-        if not unclear_items:
-            st.caption("No unclear items right now.")
-        for it in unclear_items:
-            render_scope_card(it, "card-unclear", "badge-unclear", "⚠️")
-
-        # Section 4: Missing (Red)
-        st.markdown(
-            f'<div class="sec-missing"><strong>🚨 Missing ({len(missing_items)})</strong></div>',
-            unsafe_allow_html=True,
-        )
-        if not missing_items:
-            st.caption("No missing items right now.")
-        for it in missing_items:
-            render_scope_card(it, "card-missing", "badge-missing", "🚨")
-
-        # Section 5: Future / Conditional Possibilities (Purple)
-        if future_items:
-            st.markdown(
-                f'<div class="sec-future"><strong>🔮 Future / Conditional Scope ({len(future_items)})</strong></div>',
-                unsafe_allow_html=True,
-            )
-            for f_it in future_items:
-                render_scope_card(f_it, "card-future", "badge-future", "🔮")
-
-        # Section 3 (UI): Open Issues Checklist + Targeted Reply Generator
-        st.divider()
-        st.subheader("3. Pending, Unclear & Missing Issues Checklist")
-        open_problems = get_open_problem_items()
-
-        if not open_problems:
-            st.success(
-                "All active Pending, Unclear, and Missing items have been resolved!"
-            )
-        else:
-            st.caption(
-                "Check off items you want to include in a targeted client reply:"
-            )
-            icon_map = {"Pending": "⏳", "Unclear": "⚠️", "Missing": "🚨"}
-            selected_problems = []
-            for p in open_problems:
-                p_icon = icon_map.get(p["status"], "⚠️")
-                q_preview = f" — *{p['question']}*" if p.get("question") else ""
-                checked = st.checkbox(
-                    f"{p_icon} **[{p['status']}] {p['title']}**{q_preview}",
-                    value=st.session_state.get(f"prob_chk_{p['id']}", False),
-                    key=f"prob_chk_{p['id']}",
-                )
-                if checked:
-                    selected_problems.append(p)
-
-            st.radio(
-                "Generate client follow-up message for:",
-                options=[
-                    "All Open Problems (Pending + Unclear + Missing)",
-                    "Only Selected Problems",
-                ],
-                key="reply_scope_mode",
-                horizontal=True,
+            st.text_area(
+                "Paste raw client email, chat, or brief:",
+                key="raw_request_input",
+                height=190,
+                placeholder="e.g., Hey, can you make our landing page look modern and fast by next week?",
             )
 
-            if st.button(
-                "Generate Client Reply for Scope",
-                type="primary",
-                use_container_width=True,
-            ):
-                if st.session_state.reply_scope_mode == "Only Selected Problems":
-                    chosen = selected_problems
-                    if not chosen:
-                        st.warning(
-                            "Check at least one Pending, Unclear, or Missing item above first."
-                        )
-                    else:
-                        with st.spinner(
-                            "Drafting targeted client questions for selected issues..."
-                        ):
-                            try:
-                                generate_targeted_followup(chosen)
-                                st.rerun()
-                            except Exception as e:
-                                st.session_state.last_error_tb = traceback.format_exc()
-                                st.error(f"Failed to generate targeted reply: {e}")
+            if st.button("Analyze Request", type="primary", use_container_width=True):
+                if not st.session_state.raw_request_input.strip():
+                    st.warning(
+                        "Paste a client request or click 'Load Sample Request' first."
+                    )
                 else:
-                    with st.spinner(
-                        "Drafting follow-up message for all Pending, Unclear & Missing issues..."
-                    ):
+                    with st.spinner("Auditing scope, quotes, and missing decisions..."):
                         try:
-                            generate_targeted_followup(open_problems)
+                            run_initial_analysis(st.session_state.raw_request_input)
                             st.rerun()
                         except Exception as e:
                             st.session_state.last_error_tb = traceback.format_exc()
-                            st.error(f"Failed to generate reply: {e}")
-
-        # Section 4: Editable & Copyable Outputs
-        st.divider()
-        st.subheader("4. Editable & Copyable Outputs")
-        tab_q, tab_brief, tab_json = st.tabs(
-            [
-                "✉️ Client Follow-Up Questions",
-                "📄 Full Draft Brief (Markdown)",
-                "🧩 JSON Snapshot",
-            ]
-        )
-
-        with tab_q:
-            st.text_area(
-                "Edit message before sending to client:",
-                key="followup_msg_input",
-                height=210,
-            )
-            st.caption("One-click copy:")
-            st.code(st.session_state.followup_msg_input, language="markdown")
-
-        with tab_brief:
-            st.text_area(
-                "Edit full project brief:",
-                key="draft_brief_input",
-                height=240,
-            )
-            st.caption("One-click copy:")
-            st.code(st.session_state.draft_brief_input, language="markdown")
-
-        with tab_json:
-            if not st.session_state.json_snapshot_text:
-                st.session_state.json_snapshot_text = build_json_snapshot()
-
-            j_col1, j_col2 = st.columns(2)
-            if j_col1.button(
-                "Refresh JSON from Current Brief", use_container_width=True
-            ):
-                st.session_state.json_snapshot_text = build_json_snapshot()
+                            st.error(f"Analysis failed: {e}")
+        else:
+            top_c1, top_c2 = st.columns(2)
+            if top_c1.button("Load JSON Snapshot", use_container_width=True):
+                open_json_loader_dialog()
+            if top_c2.button("Reset Workspace", use_container_width=True):
+                reset_workspace()
                 st.rerun()
-            j_col2.download_button(
-                "Download .json Snapshot",
-                data=st.session_state.json_snapshot_text,
-                file_name="briefready_snapshot.json",
-                mime="application/json",
-                use_container_width=True,
+
+            render_locked_message(st.session_state.original_request_record, "orig_req")
+            for idx, rep in enumerate(st.session_state.reply_records):
+                render_locked_message(rep, f"reply_{idx}")
+
+        if st.session_state.last_error_tb:
+            with st.expander("Show Error Traceback"):
+                st.code(st.session_state.last_error_tb)
+
+        if st.session_state.brief_items:
+            st.divider()
+            st.subheader("2. Client Reply Re-Analyzer")
+            sample_reply_label = (
+                "Generate Updated Sample Reply"
+                if st.session_state.reply_records
+                else "Load Sample Client Reply"
             )
+            if st.button(sample_reply_label, use_container_width=True):
+                if not st.session_state.reply_records:
+                    st.session_state.reply_text_input = SAMPLE_CLIENT_REPLY
+                    st.rerun()
+                else:
+                    with st.spinner(
+                        "Drafting a follow-up client reply based on prior replies & open items..."
+                    ):
+                        try:
+                            st.session_state.reply_text_input = generate_next_sample_reply()
+                            st.rerun()
+                        except Exception as e:
+                            st.session_state.last_error_tb = traceback.format_exc()
+                            st.error(f"Failed to generate sample reply: {e}")
 
             st.text_area(
-                "JSON workspace export (copy this to save/restore later):",
-                key="json_snapshot_text",
-                height=220,
+                "Paste client's reply to re-audit scope & catch new ambiguities:",
+                key="reply_text_input",
+                height=190,
+                placeholder="Paste client answers here...",
             )
-            st.caption("One-click copy:")
-            st.code(st.session_state.json_snapshot_text, language="json")
+            if st.button(
+                "Re-Analyze with Client Reply", type="primary", use_container_width=True
+            ):
+                if not st.session_state.reply_text_input.strip():
+                    st.warning("Paste a client reply first.")
+                else:
+                    with st.spinner(
+                        "Re-auditing existing items & scanning reply for new scope/blockers..."
+                    ):
+                        try:
+                            run_reply_reanalysis(st.session_state.reply_text_input)
+                            st.rerun()
+                        except Exception as e:
+                            st.session_state.last_error_tb = traceback.format_exc()
+                            st.error(f"Re-analysis failed: {e}")
+
+    with col_out:
+        if not st.session_state.brief_items:
+            st.info(
+                "Paste a vague client request on the left (or click **Load Sample Request** / **Load JSON Snapshot**) to generate your structured brief."
+            )
+        else:
+            render_analyzed_brief_board(
+                st.session_state.project_summary,
+                st.session_state.brief_items,
+                key_prefix="live",
+            )
+
+            st.divider()
+            st.subheader("3. Pending, Unclear & Missing Issues Checklist")
+            open_problems = get_open_problem_items()
+
+            if not open_problems:
+                st.success(
+                    "All active Pending, Unclear, and Missing items have been resolved!"
+                )
+            else:
+                st.caption(
+                    "Check off items you want to include in a targeted client reply:"
+                )
+                icon_map = {"Pending": "⏳", "Unclear": "⚠️", "Missing": "🚨"}
+                selected_problems = []
+                for p in open_problems:
+                    p_icon = icon_map.get(p["status"], "⚠️")
+                    q_preview = f" — *{p['question']}*" if p.get("question") else ""
+                    checked = st.checkbox(
+                        f"{p_icon} **[{p['status']}] {p['title']}**{q_preview}",
+                        value=st.session_state.get(f"prob_chk_{p['id']}", False),
+                        key=f"prob_chk_{p['id']}",
+                    )
+                    if checked:
+                        selected_problems.append(p)
+
+                st.radio(
+                    "Generate client follow-up message for:",
+                    options=[
+                        "All Open Problems (Pending + Unclear + Missing)",
+                        "Only Selected Problems",
+                    ],
+                    key="reply_scope_mode",
+                    horizontal=True,
+                )
+
+                if st.button(
+                    "Generate Client Reply for Scope",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    if st.session_state.reply_scope_mode == "Only Selected Problems":
+                        chosen = selected_problems
+                        if not chosen:
+                            st.warning(
+                                "Check at least one Pending, Unclear, or Missing item above first."
+                            )
+                        else:
+                            with st.spinner(
+                                "Drafting targeted client questions for selected issues..."
+                            ):
+                                try:
+                                    generate_targeted_followup(chosen)
+                                    st.rerun()
+                                except Exception as e:
+                                    st.session_state.last_error_tb = traceback.format_exc()
+                                    st.error(f"Failed to generate targeted reply: {e}")
+                    else:
+                        with st.spinner(
+                            "Drafting follow-up message for all Pending, Unclear & Missing issues..."
+                        ):
+                            try:
+                                generate_targeted_followup(open_problems)
+                                st.rerun()
+                            except Exception as e:
+                                st.session_state.last_error_tb = traceback.format_exc()
+                                st.error(f"Failed to generate reply: {e}")
+
+            st.divider()
+            st.subheader("4. Editable & Copyable Outputs")
+            tab_q, tab_brief, tab_json = st.tabs(
+                [
+                    "✉️ Client Follow-Up Questions",
+                    "📄 Full Draft Brief (Markdown)",
+                    "🧩 JSON Snapshot",
+                ]
+            )
+
+            with tab_q:
+                st.text_area(
+                    "Edit message before sending to client:",
+                    key="followup_msg_input",
+                    height=210,
+                )
+                st.caption("One-click copy:")
+                st.code(st.session_state.followup_msg_input, language="markdown")
+
+            with tab_brief:
+                st.text_area(
+                    "Edit full project brief:",
+                    key="draft_brief_input",
+                    height=240,
+                )
+                st.caption("One-click copy:")
+                st.code(st.session_state.draft_brief_input, language="markdown")
+
+            with tab_json:
+                if not st.session_state.json_snapshot_text:
+                    st.session_state.json_snapshot_text = build_json_snapshot()
+
+                j_col1, j_col2 = st.columns(2)
+                if j_col1.button(
+                    "Refresh JSON from Current Brief", use_container_width=True
+                ):
+                    st.session_state.json_snapshot_text = build_json_snapshot()
+                    st.rerun()
+                j_col2.download_button(
+                    "Download .json Snapshot",
+                    data=st.session_state.json_snapshot_text,
+                    file_name="briefready_snapshot.json",
+                    mime="application/json",
+                    use_container_width=True,
+                )
+
+                st.text_area(
+                    "JSON workspace export (copy this to save/restore later):",
+                    key="json_snapshot_text",
+                    height=220,
+                )
+                st.caption("One-click copy:")
+                st.code(st.session_state.json_snapshot_text, language="json")
