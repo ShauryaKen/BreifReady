@@ -23,71 +23,6 @@ st.set_page_config(
 
 st.markdown(
     """<style>
-/* Trim top padding & make Streamlit header compact/transparent */
-.block-container {
-    padding-top: 2.6rem !important;
-}
-[data-testid="stHeader"] {
-    height: 2.2rem !important;
-    min-height: 2.2rem !important;
-    background: transparent !important;
-}
-
-/* Sticky thin top navigation bar */
-.st-key-sticky_topbar {
-    position: sticky !important;
-    top: 2.2rem !important;
-    z-index: 999 !important;
-    background: rgba(255, 255, 255, 0.94) !important;
-    backdrop-filter: blur(8px);
-    border-bottom: 1px solid rgba(148, 163, 184, 0.28);
-    padding: 4px 10px !important;
-    margin-bottom: 10px !important;
-}
-
-@media (prefers-color-scheme: dark) {
-    .st-key-sticky_topbar {
-        background: rgba(14, 17, 23, 0.94) !important;
-        border-bottom-color: rgba(148, 163, 184, 0.2);
-    }
-}
-
-.st-key-sticky_topbar [data-testid="stHorizontalBlock"] {
-    align-items: center !important;
-    gap: 0.4rem !important;
-}
-
-.st-key-sticky_topbar button {
-    padding-top: 0.2rem !important;
-    padding-bottom: 0.2rem !important;
-    min-height: 1.95rem !important;
-    font-size: 0.85rem !important;
-}
-
-.topbar-brand-right {
-    text-align: right;
-    font-size: 0.88rem;
-    font-weight: 700;
-    letter-spacing: 0.02em;
-    opacity: 0.85;
-    white-space: nowrap;
-}
-
-/* Ensure pointer cursor over buttons and inner elements */
-button,
-[data-testid="stBaseButton-primary"],
-[data-testid="stBaseButton-secondary"],
-.stButton > button {
-    cursor: pointer !important;
-}
-button > div,
-button > span,
-button > p,
-.stButton > button > div {
-    cursor: pointer !important;
-    pointer-events: none;
-}
-
 .sec-confirmed {
     border-left: 5px solid #22c55e;
     background: rgba(34, 197, 94, 0.14);
@@ -1703,42 +1638,35 @@ def reset_workspace():
 
 
 # ---------------------------------------------------------------------------
-# 7. Sticky Thin Top Bar (Centered Nav Buttons + Right "BriefReady" Label)
+# 7. Top Navigation Bar (Home / Analyze Request / Example Brief)
 # ---------------------------------------------------------------------------
-with st.container(key="sticky_topbar"):
-    _, nav_home, nav_analyze, nav_example, nav_brand = st.columns(
-        [1.8, 1.15, 1.55, 1.5, 2.0]
-    )
+nav_home, nav_analyze, nav_example, nav_spacer = st.columns([1.1, 1.5, 1.5, 4.9])
 
-    if nav_home.button(
-        "🏠 Home",
-        type="primary" if st.session_state.active_view == "home" else "secondary",
-        use_container_width=True,
-    ):
-        st.session_state.active_view = "home"
-        st.rerun()
+if nav_home.button(
+    "🏠 Home",
+    type="primary" if st.session_state.active_view == "home" else "secondary",
+    use_container_width=True,
+):
+    st.session_state.active_view = "home"
+    st.rerun()
 
-    if nav_analyze.button(
-        "🔍 Analyze Request",
-        type="primary" if st.session_state.active_view == "analyze" else "secondary",
-        use_container_width=True,
-    ):
-        st.session_state.active_view = "analyze"
-        st.rerun()
+if nav_analyze.button(
+    "🔍 Analyze Request",
+    type="primary" if st.session_state.active_view == "analyze" else "secondary",
+    use_container_width=True,
+):
+    st.session_state.active_view = "analyze"
+    st.rerun()
 
-    if nav_example.button(
-        "📌 Example Brief",
-        type="primary" if st.session_state.active_view == "example" else "secondary",
-        use_container_width=True,
-    ):
-        st.session_state.active_view = "example"
-        st.rerun()
+if nav_example.button(
+    "📌 Example Brief",
+    type="primary" if st.session_state.active_view == "example" else "secondary",
+    use_container_width=True,
+):
+    st.session_state.active_view = "example"
+    st.rerun()
 
-    with nav_brand:
-        st.markdown(
-            '<div class="topbar-brand-right">📋 BriefReady</div>',
-            unsafe_allow_html=True,
-        )
+st.divider()
 
 
 # ---------------------------------------------------------------------------
