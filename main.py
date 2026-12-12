@@ -23,39 +23,6 @@ st.set_page_config(
 
 st.markdown(
     """<style>
-/* Hide Streamlit Cloud Share, Star, Edit, and GitHub icons while keeping the 3-dot menu */
-[data-testid="stToolbarActions"],
-.stAppDeployButton,
-[data-testid="stAppDeployButton"] {
-    display: none !important;
-}
-
-/* Make the default Streamlit header transparent & click-through except the 3-dot menu */
-header[data-testid="stHeader"] {
-    background: transparent !important;
-    pointer-events: none;
-    height: 3.4rem !important;
-}
-header[data-testid="stHeader"] [data-testid="stMainMenu"] {
-    pointer-events: auto;
-    margin-top: 8px;
-    margin-right: 10px;
-}
-
-/* Pull content flush to top and leave room on the right for the 3-dot menu */
-.block-container {
-    padding-top: 0.65rem !important;
-    padding-right: 3.6rem !important;
-}
-
-/* Defined boundary & subtle elevation between upper nav tab area and lower window */
-.top-nav-divider {
-    border: none;
-    border-bottom: 2px solid rgba(148, 163, 184, 0.45);
-    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
-    margin: 0.65rem -3.6rem 1.25rem -1rem;
-}
-
 .sec-confirmed {
     border-left: 5px solid #22c55e;
     background: rgba(34, 197, 94, 0.14);
@@ -865,7 +832,7 @@ def build_preanalyzed_example_bundle() -> dict:
             "quote": "hold off on custom reporting exports until Phase 2 if budget gets tight.",
             "initial_quote": "hold off on custom reporting exports until Phase 2 if budget gets tight.",
             "quote_verified": True,
-            "reason": "Marked as conditional/Phase 2 depending on budget—excluded from core sprint scope until approved.",
+            "reason": "Marked as conditional/Phase 2 depending on budget—excluded from core Round/Sprint 1 scope until approved.",
             "question": None,
             "is_future_possibility": True,
             "resolution": "",
@@ -1671,12 +1638,9 @@ def reset_workspace():
 
 
 # ---------------------------------------------------------------------------
-# 7. Top Navigation Bar (Right-Aligned Buttons Next to 3-Dot Menu + Defined Boundary)
+# 7. Top Navigation Bar (Home / Analyze Request / Example Brief)
 # ---------------------------------------------------------------------------
-nav_spacer, nav_home, nav_analyze, nav_example = st.columns(
-    [5.4, 1.05, 1.45, 1.45],
-    vertical_alignment="center",
-)
+nav_home, nav_analyze, nav_example, nav_spacer = st.columns([1.1, 1.5, 1.5, 4.9])
 
 if nav_home.button(
     "🏠 Home",
@@ -1702,7 +1666,7 @@ if nav_example.button(
     st.session_state.active_view = "example"
     st.rerun()
 
-st.markdown('<hr class="top-nav-divider">', unsafe_allow_html=True)
+st.divider()
 
 
 # ---------------------------------------------------------------------------
