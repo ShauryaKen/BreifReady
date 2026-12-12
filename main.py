@@ -23,6 +23,39 @@ st.set_page_config(
 
 st.markdown(
     """<style>
+/* Hide Streamlit Cloud Share, Star, Edit, and GitHub icons while keeping the 3-dot menu */
+[data-testid="stToolbarActions"],
+.stAppDeployButton,
+[data-testid="stAppDeployButton"] {
+    display: none !important;
+}
+
+/* Make the default Streamlit header transparent & click-through except the 3-dot menu */
+header[data-testid="stHeader"] {
+    background: transparent !important;
+    pointer-events: none;
+    height: 3.4rem !important;
+}
+header[data-testid="stHeader"] [data-testid="stMainMenu"] {
+    pointer-events: auto;
+    margin-top: 8px;
+    margin-right: 10px;
+}
+
+/* Pull content flush to top and leave room on the right for the 3-dot menu */
+.block-container {
+    padding-top: 0.65rem !important;
+    padding-right: 3.6rem !important;
+}
+
+/* Defined boundary & subtle elevation between upper nav tab area and lower window */
+.top-nav-divider {
+    border: none;
+    border-bottom: 2px solid rgba(148, 163, 184, 0.45);
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+    margin: 0.65rem -3.6rem 1.25rem -1rem;
+}
+
 .sec-confirmed {
     border-left: 5px solid #22c55e;
     background: rgba(34, 197, 94, 0.14);
@@ -832,7 +865,7 @@ def build_preanalyzed_example_bundle() -> dict:
             "quote": "hold off on custom reporting exports until Phase 2 if budget gets tight.",
             "initial_quote": "hold off on custom reporting exports until Phase 2 if budget gets tight.",
             "quote_verified": True,
-            "reason": "Marked as conditional/Phase 2 depending on budget—excluded from core Round/Sprint 1 scope until approved.",
+            "reason": "Marked as conditional/Phase 2 depending on budget—excluded from core sprint scope until approved.",
             "question": None,
             "is_future_possibility": True,
             "resolution": "",
@@ -1483,7 +1516,9 @@ def render_locked_message(record: dict, key_prefix: str):
         )
 
 
-def render_scope_card(it: dict, sec_class: str, badge_class: str, icon: str, key_suffix: str = ""):
+def render_scope_card(
+    it: dict, sec_class: str, badge_class: str, icon: str, key_suffix: str = ""
+):
     safe_title = html.escape(str(it.get("title", "")), quote=True)
     safe_quote = html.escape(str(it.get("quote", "")), quote=True)
     safe_reason = html.escape(str(it.get("reason", "")), quote=True)
@@ -1568,7 +1603,9 @@ def render_analyzed_brief_board(
     if not confirmed_items:
         st.caption("No confirmed items yet.")
     for idx, it in enumerate(confirmed_items):
-        render_scope_card(it, "card-confirmed", "badge-confirmed", "✅", f"{key_prefix}_c_{idx}")
+        render_scope_card(
+            it, "card-confirmed", "badge-confirmed", "✅", f"{key_prefix}_c_{idx}"
+        )
 
     st.markdown(
         f'<div class="sec-pending"><strong>⏳ Pending ({len(pending_items)})</strong></div>',
@@ -1577,7 +1614,9 @@ def render_analyzed_brief_board(
     if not pending_items:
         st.caption("No pending dependencies or awaiting approvals right now.")
     for idx, it in enumerate(pending_items):
-        render_scope_card(it, "card-pending", "badge-pending", "⏳", f"{key_prefix}_p_{idx}")
+        render_scope_card(
+            it, "card-pending", "badge-pending", "⏳", f"{key_prefix}_p_{idx}"
+        )
 
     st.markdown(
         f'<div class="sec-unclear"><strong>⚠️ Unclear ({len(unclear_items)})</strong></div>',
@@ -1586,7 +1625,9 @@ def render_analyzed_brief_board(
     if not unclear_items:
         st.caption("No unclear items right now.")
     for idx, it in enumerate(unclear_items):
-        render_scope_card(it, "card-unclear", "badge-unclear", "⚠️", f"{key_prefix}_u_{idx}")
+        render_scope_card(
+            it, "card-unclear", "badge-unclear", "⚠️", f"{key_prefix}_u_{idx}"
+        )
 
     st.markdown(
         f'<div class="sec-missing"><strong>🚨 Missing ({len(missing_items)})</strong></div>',
@@ -1595,7 +1636,9 @@ def render_analyzed_brief_board(
     if not missing_items:
         st.caption("No missing items right now.")
     for idx, it in enumerate(missing_items):
-        render_scope_card(it, "card-missing", "badge-missing", "🚨", f"{key_prefix}_m_{idx}")
+        render_scope_card(
+            it, "card-missing", "badge-missing", "🚨", f"{key_prefix}_m_{idx}"
+        )
 
     if future_items:
         st.markdown(
@@ -1603,7 +1646,9 @@ def render_analyzed_brief_board(
             unsafe_allow_html=True,
         )
         for idx, f_it in enumerate(future_items):
-            render_scope_card(f_it, "card-future", "badge-future", "🔮", f"{key_prefix}_f_{idx}")
+            render_scope_card(
+                f_it, "card-future", "badge-future", "🔮", f"{key_prefix}_f_{idx}"
+            )
 
 
 def reset_workspace():
@@ -1626,9 +1671,12 @@ def reset_workspace():
 
 
 # ---------------------------------------------------------------------------
-# 7. Top Navigation Bar (Home / Analyze Request / Example Brief)
+# 7. Top Navigation Bar (Right-Aligned Buttons Next to 3-Dot Menu + Defined Boundary)
 # ---------------------------------------------------------------------------
-nav_home, nav_analyze, nav_example, nav_spacer = st.columns([1.1, 1.5, 1.5, 4.9])
+nav_spacer, nav_home, nav_analyze, nav_example = st.columns(
+    [5.4, 1.05, 1.45, 1.45],
+    vertical_alignment="center",
+)
 
 if nav_home.button(
     "🏠 Home",
@@ -1654,7 +1702,7 @@ if nav_example.button(
     st.session_state.active_view = "example"
     st.rerun()
 
-st.divider()
+st.markdown('<hr class="top-nav-divider">', unsafe_allow_html=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1839,7 +1887,9 @@ else:
                         "Drafting a follow-up client reply based on prior replies & open items..."
                     ):
                         try:
-                            st.session_state.reply_text_input = generate_next_sample_reply()
+                            st.session_state.reply_text_input = (
+                                generate_next_sample_reply()
+                            )
                             st.rerun()
                         except Exception as e:
                             st.session_state.last_error_tb = traceback.format_exc()
@@ -1933,7 +1983,9 @@ else:
                                     generate_targeted_followup(chosen)
                                     st.rerun()
                                 except Exception as e:
-                                    st.session_state.last_error_tb = traceback.format_exc()
+                                    st.session_state.last_error_tb = (
+                                        traceback.format_exc()
+                                    )
                                     st.error(f"Failed to generate targeted reply: {e}")
                     else:
                         with st.spinner(
