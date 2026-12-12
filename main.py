@@ -58,6 +58,46 @@ st.markdown(
     border-radius: 6px;
     margin-bottom: 10px;
 }
+.card-confirmed {
+    border: 1px solid rgba(34, 197, 94, 0.25);
+    border-left: 4px solid #22c55e;
+    background: rgba(34, 197, 94, 0.06);
+    padding: 10px 14px;
+    border-radius: 6px;
+    margin-bottom: 8px;
+}
+.card-pending {
+    border: 1px solid rgba(59, 130, 246, 0.25);
+    border-left: 4px solid #3b82f6;
+    background: rgba(59, 130, 246, 0.06);
+    padding: 10px 14px;
+    border-radius: 6px;
+    margin-bottom: 8px;
+}
+.card-unclear {
+    border: 1px solid rgba(245, 158, 11, 0.25);
+    border-left: 4px solid #f59e0b;
+    background: rgba(245, 158, 11, 0.06);
+    padding: 10px 14px;
+    border-radius: 6px;
+    margin-bottom: 8px;
+}
+.card-missing {
+    border: 1px solid rgba(239, 68, 68, 0.25);
+    border-left: 4px solid #ef4444;
+    background: rgba(239, 68, 68, 0.06);
+    padding: 10px 14px;
+    border-radius: 6px;
+    margin-bottom: 8px;
+}
+.card-future {
+    border: 1px solid rgba(168, 85, 247, 0.25);
+    border-left: 4px solid #a855f7;
+    background: rgba(168, 85, 247, 0.06);
+    padding: 10px 14px;
+    border-radius: 6px;
+    margin-bottom: 8px;
+}
 .badge-confirmed { color: #16a34a; font-weight: 700; font-size: 0.95rem; }
 .badge-pending   { color: #2563eb; font-weight: 700; font-size: 0.95rem; }
 .badge-unclear   { color: #d97706; font-weight: 700; font-size: 0.95rem; }
@@ -137,18 +177,6 @@ MODEL_FALLBACKS = (
 )
 
 
-def _extract_json_object(text: str) -> str:
-    cleaned = text.strip()
-    fenced = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned)
-    if fenced:
-        cleaned = fenced.group(1).strip()
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        return cleaned[start : end + 1]
-    return cleaned
-
-
 def call_gemini_structured(prompt: str, schema_cls: type[BaseModel]):
     api_key = get_api_key()
     if not api_key:
@@ -157,14 +185,6 @@ def call_gemini_structured(prompt: str, schema_cls: type[BaseModel]):
         )
 
     client = genai.Client(api_key=api_key)
-    schema_json = json.dumps(schema_cls.model_json_schema(), indent=2)
-    full_prompt = (
-        f"{prompt}\n\n"
-        "Respond ONLY with a valid JSON object matching this JSON Schema. "
-        "Do not wrap in extra commentary:\n"
-        f"{schema_json}"
-    )
-
     last_err = None
     last_tb = ""
 
@@ -173,15 +193,17 @@ def call_gemini_structured(prompt: str, schema_cls: type[BaseModel]):
             try:
                 response = client.models.generate_content(
                     model=model_name,
-                    contents=full_prompt,
+                    contents=prompt,
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
+                        response_schema=schema_cls,
                         temperature=0.0,
                     ),
                 )
+                if getattr(response, "parsed", None) is not None:
+                    return response.parsed
                 raw_text = (getattr(response, "text", None) or "").strip()
-                json_str = _extract_json_object(raw_text)
-                return schema_cls.model_validate_json(json_str)
+                return schema_cls.model_validate_json(raw_text)
             except Exception as exc:
                 last_err = exc
                 last_tb = traceback.format_exc()
