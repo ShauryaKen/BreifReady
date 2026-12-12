@@ -154,6 +154,17 @@ st.markdown(
     margin-top: -4px;
     margin-bottom: 14px;
 }
+
+/* Home page */
+.home-hero{border:1px solid rgba(148,163,184,.28);border-radius:22px;padding:clamp(28px,5vw,58px);margin:18px 0 30px;background:radial-gradient(circle at 88% 12%,rgba(59,130,246,.15),transparent 28%),radial-gradient(circle at 8% 100%,rgba(16,185,129,.11),transparent 32%),linear-gradient(135deg,rgba(148,163,184,.10),rgba(148,163,184,.035));}
+.home-eyebrow{display:inline-flex;align-items:center;gap:8px;padding:6px 11px;border:1px solid rgba(59,130,246,.28);border-radius:999px;color:#2563eb;background:rgba(59,130,246,.08);font-size:.78rem;font-weight:750;letter-spacing:.07em;text-transform:uppercase;margin-bottom:17px;}
+.home-title{font-size:clamp(2.2rem,4.3vw,3.65rem);line-height:1.08;font-weight:820;letter-spacing:-.045em;max-width:900px;margin:0 0 18px;}
+.home-title span{color:#2563eb}.home-lead{max-width:790px;font-size:1.12rem;line-height:1.65;opacity:.82;margin-bottom:24px}
+.home-proof-row{display:flex;flex-wrap:wrap;gap:10px;margin-top:27px}.home-proof{display:inline-flex;gap:8px;align-items:center;padding:8px 12px;border-radius:10px;background:rgba(148,163,184,.10);border:1px solid rgba(148,163,184,.2);font-size:.86rem}
+.home-section-kicker{color:#2563eb;font-size:.76rem;font-weight:800;letter-spacing:.1em;text-transform:uppercase;margin-bottom:7px}.home-section-title{font-size:1.75rem;font-weight:780;letter-spacing:-.025em;margin:0 0 7px}.home-section-copy{opacity:.76;max-width:760px;margin-bottom:20px;line-height:1.55}
+.home-step{height:100%;min-height:230px;padding:21px;margin-bottom:32px;border:1px solid rgba(148,163,184,.28);border-radius:16px;background:rgba(148,163,184,.065)}.home-step-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px}.home-step-num{font-size:.76rem;color:#2563eb;font-weight:800;letter-spacing:.08em}.home-step-icon{width:42px;height:42px;border-radius:12px;display:grid;place-items:center;color:#2563eb;background:rgba(59,130,246,.11);font-size:1.35rem}.home-step-title{font-size:1.08rem;font-weight:760;margin-bottom:8px}.home-step-desc{font-size:.91rem;line-height:1.55;opacity:.78}
+.home-detail{height:100%;padding:19px;border:1px solid rgba(148,163,184,.25);border-radius:14px;background:rgba(148,163,184,.045)}.home-detail-title{font-weight:760;margin:8px 0 5px}.home-detail-copy{font-size:.9rem;line-height:1.5;opacity:.78}.home-icon{color:#2563eb;font-size:1.35rem;vertical-align:-.2em}.home-bottom{margin:28px 0 8px;padding:24px 26px;border-radius:16px;background:linear-gradient(110deg,rgba(37,99,235,.10),rgba(16,185,129,.07));border:1px solid rgba(59,130,246,.18)}
+@media(max-width:800px){.home-step{min-height:0}.home-hero{padding:26px 22px}}
 </style>""",
     unsafe_allow_html=True,
 )
@@ -1485,6 +1496,7 @@ def init_state():
         "client_dependencies": [],
         "followup_msg_input": "",
         "draft_brief_input": "",
+        "sow_input": "",
         "json_snapshot_text": "",
         "reply_scope_mode": "All Open Problems (Pending + Unclear + Missing)",
         "last_error_tb": "",
@@ -1629,6 +1641,273 @@ def build_markdown_brief() -> str:
     )
 
 
+def _sow_bullet(values: list[str]) -> list[str]:
+    cleaned = []
+    seen = set()
+    for value in values:
+        text_value = re.sub(r"\s+", " ", str(value or "")).strip()
+        key = text_value.casefold()
+        if text_value and key not in seen:
+            seen.add(key)
+            cleaned.append(text_value)
+    return [f"- {value}" for value in cleaned] or [
+        "- Not specified in the analyzed source."
+    ]
+
+
+def _extract_explicit_exclusions(original_text: str) -> list[str]:
+    """Extract only bullets found under an explicitly labelled exclusions section."""
+    match = re.search(
+        r"(?:^|\n)\s*(?:#+\s*)?(?:explicit\s+)?(?:out\s+of\s+scope|exclusions?|not\s+included)\s*:?\s*\n"
+        r"(?P<body>(?:(?:\s*[-*•]\s*.+|.{1,240}\n)){1,20})",
+        original_text or "",
+        flags=re.I,
+    )
+    if not match:
+        return []
+    body = match.group("body")
+    return [
+        re.sub(r"^\s*[-*•]\s*", "", line).strip()
+        for line in body.splitlines()
+        if re.match(r"^\s*[-*•]\s*.+", line)
+    ]
+
+
+def build_statement_of_work() -> str:
+    """Build a conservative, editable SOW from source-backed and approved project data."""
+    baseline = st.session_state.get("original_baseline") or {}
+    original_record = st.session_state.get("original_request_record") or {}
+    original_text = str(original_record.get("content") or "")
+    all_items = st.session_state.get("brief_items", [])
+    proposals = st.session_state.get("scope_impact_proposals", [])
+
+    # Baseline requirements are eligible only when still Confirmed.
+    baseline_items = [
+        item
+        for item in all_items
+        if item.get("initial_quote_source_id") == "original"
+        and item.get("status") == "Confirmed"
+        and not item.get("is_future_possibility")
+        and not item.get("requires_scope_approval")
+        and item.get("scope_approval_status") not in {"Pending Approval", "Rejected"}
+    ]
+
+    # A reply-origin item is eligible only when its corresponding change proposal
+    # has an explicit Approved decision.
+    approved_reply_items = []
+    for item in all_items:
+        if item.get("initial_quote_source_id") == "original" or item.get(
+            "is_future_possibility"
+        ):
+            continue
+        if item.get("status") != "Confirmed":
+            continue
+        matching = [
+            proposal
+            for proposal in proposals
+            if proposal.get("approval_status") == "Approved"
+            and proposal_matches_item(proposal, item)
+        ]
+        if matching:
+            approved_reply_items.append(item)
+
+    included_items = baseline_items + approved_reply_items
+    deliverables = list(
+        baseline.get("deliverables", st.session_state.get("deliverables", []))
+    )
+    for proposal in proposals:
+        if (
+            proposal.get("approval_status") == "Approved"
+            and proposal.get("category") == "New Scope"
+        ):
+            matching = next(
+                (
+                    it
+                    for it in approved_reply_items
+                    if proposal_matches_item(proposal, it)
+                ),
+                None,
+            )
+            title = (matching or {}).get("title") or proposal.get("title")
+            if title and title not in deliverables:
+                deliverables.append(title)
+
+    pending_changes = [
+        p
+        for p in proposals
+        if p.get("approval_status", "Pending Approval") == "Pending Approval"
+    ]
+    unresolved_items = [
+        item
+        for item in all_items
+        if not item.get("is_future_possibility")
+        and item.get("status") in {"Pending", "Unclear", "Missing"}
+    ]
+    exclusions = _extract_explicit_exclusions(original_text)
+    summary = str(
+        baseline.get("project_summary") or st.session_state.get("project_summary") or ""
+    ).strip()
+    deadline = baseline.get("deadline") or "Not specified in the original request"
+
+    lines = [
+        "# Statement of Work (Draft)",
+        "",
+        "> **Draft for review — not ready for signature.** This document is assembled from the analyzed original request and explicitly approved changes. Confirm all placeholders, commercial terms, acceptance procedures, and legal terms with the parties before signing.",
+        "",
+        "## 1. Project Details",
+        "",
+        f"- **Project:** {summary if summary else '[Project name not clearly specified — confirm]'}",
+        "- **Client:** [Client legal name — confirm]",
+        "- **Service provider:** [Provider legal name — confirm]",
+        "- **Prepared on:** " + datetime.now().strftime("%d %B %Y"),
+        "",
+        "## 2. Purpose and Background",
+        "",
+        summary or "Not specified in the original request.",
+        "",
+        "## 3. Scope of Work",
+        "",
+        "The following requirements are included because they appear in the original baseline as Confirmed, or are supported by an explicitly approved change request.",
+        "",
+    ]
+    if included_items:
+        for item in included_items:
+            lines.append(f"### {item.get('title', 'Untitled requirement')}")
+            lines.append(str(item.get("reason") or ""))
+            if item.get("acceptance_criteria"):
+                lines.append(
+                    f"- **Source-backed acceptance criteria:** {item['acceptance_criteria']}"
+                )
+            else:
+                lines.append(
+                    "- **Acceptance criteria:** Not specified in the source; must be agreed before sign-off."
+                )
+            if item.get("quote"):
+                lines.append(f'- **Source evidence:** "{item["quote"]}"')
+            lines.append("")
+    else:
+        lines.extend(
+            [
+                "- No requirements currently qualify for inclusion. Resolve the scope register before issuing an SOW.",
+                "",
+            ]
+        )
+
+    lines += [
+        "## 4. Deliverables",
+        "",
+        *_sow_bullet(deliverables),
+        "",
+        "## 5. Explicit Exclusions",
+        "",
+        *_sow_bullet(exclusions),
+        "",
+        "## 6. Client Responsibilities and Dependencies",
+        "",
+    ]
+    client_inputs = list(
+        baseline.get("client_inputs", st.session_state.get("client_inputs", []))
+    )
+    lines.extend(_sow_bullet(client_inputs))
+    dependencies = st.session_state.get("client_dependencies", [])
+    if dependencies:
+        lines.append("")
+        lines.append(
+            "The following reply-specific dependencies are recorded separately and remain subject to their stated conditions:"
+        )
+        for dep in dependencies:
+            lines.append(
+                f"- **{dep.get('title', 'Client dependency')}** ({dep.get('status', 'Pending Client Input')}): {dep.get('description', '')}"
+            )
+            if dep.get("condition"):
+                lines.append(f"  - Condition: {dep['condition']}")
+    approved_timeline_changes = [
+        proposal
+        for proposal in proposals
+        if proposal.get("category") == "Timeline Change"
+        and proposal.get("approval_status") == "Approved"
+    ]
+    lines += [
+        "",
+        "## 7. Schedule",
+        "",
+        f"- **Original baseline target date:** {deadline}.",
+    ]
+    if approved_timeline_changes:
+        for proposal in approved_timeline_changes:
+            lines.append(
+                f"- **Approved schedule change:** {proposal.get('change_description') or proposal.get('title', 'Approved timeline change')}"
+            )
+            if proposal.get("source_quote"):
+                lines.append(f'  - Client evidence: "{proposal["source_quote"]}"')
+        lines.append(
+            "- Confirm the resulting contractual delivery date and milestone plan with both parties before signing."
+        )
+    else:
+        lines.append(
+            "- No approved timeline change is recorded. The original baseline date remains the only source-backed target date."
+        )
+    lines += [
+        "",
+        "## 8. Items Not Included in This Draft",
+        "",
+    ]
+    if pending_changes:
+        lines.append(
+            "The following proposed changes are **not included** because they remain Pending Approval:"
+        )
+        lines.extend(
+            _sow_bullet([p.get("title", "Proposed change") for p in pending_changes])
+        )
+    else:
+        lines.append("- No change requests are currently pending approval.")
+    if unresolved_items:
+        lines.append("")
+        lines.append(
+            "The following unresolved requirements are excluded from committed implementation scope until clarified:"
+        )
+        lines.extend(
+            _sow_bullet(
+                [
+                    f"{it.get('title', 'Untitled')} ({it.get('status', 'Open')}): {it.get('question') or it.get('reason') or 'Clarification required'}"
+                    for it in unresolved_items
+                ]
+            )
+        )
+    lines += [
+        "",
+        "## 9. Change Control",
+        "",
+        "Any change to the scope, deliverables, schedule, assumptions, or responsibilities must be documented and approved in writing by authorized representatives of both parties before it is treated as part of the committed work. The original baseline remains the reference record; approved changes are tracked separately.",
+        "",
+        "## 10. Commercial and Legal Terms — To Be Completed",
+        "",
+        "- **Fees and pricing:** [Not provided — agree and insert].",
+        "- **Payment schedule and invoicing:** [Not provided — agree and insert].",
+        "- **Project milestones and review periods:** [Not provided — agree and insert].",
+        "- **Warranty, support, and maintenance:** [Not provided — agree and insert].",
+        "- **Intellectual property and licensing:** [Not provided — agree and insert].",
+        "- **Confidentiality and data protection:** [Not provided — agree and insert].",
+        "- **Termination and dispute resolution:** [Not provided — agree and insert].",
+        "- **Governing law:** [Not provided — agree and insert].",
+        "",
+        "## 11. Acceptance and Sign-off",
+        "",
+        "The parties should define review periods and objective acceptance tests for each deliverable before signing. No acceptance criteria have been invented where the source material did not provide them.",
+        "",
+        "| For the Client | For the Service Provider |",
+        "|---|---|",
+        "| Name: ____________________ | Name: ____________________ |",
+        "| Title: ____________________ | Title: ____________________ |",
+        "| Signature: ________________ | Signature: ________________ |",
+        "| Date: _____________________ | Date: _____________________ |",
+        "",
+        "---",
+        "*Generated by BriefReady from the current project workspace. Review source evidence, approval records, and all placeholders before external use.*",
+    ]
+    return "\n".join(lines)
+
+
 def build_json_snapshot() -> str:
     payload = {
         "schema_version": "3.0",
@@ -1642,6 +1921,7 @@ def build_json_snapshot() -> str:
         "client_dependencies": st.session_state.get("client_dependencies", []),
         "followup_msg_input": st.session_state.followup_msg_input,
         "draft_brief_input": st.session_state.draft_brief_input,
+        "sow_input": st.session_state.get("sow_input", ""),
         "next_id": st.session_state.next_id,
         "scope_impact_proposals": st.session_state.get("scope_impact_proposals", []),
         "scope_impact_summary": st.session_state.get("scope_impact_summary", ""),
@@ -1974,6 +2254,7 @@ def load_json_snapshot(raw_json: str):
     st.session_state.client_dependencies = client_dependencies
     st.session_state.followup_msg_input = followup_msg_input
     st.session_state.draft_brief_input = draft_brief_input
+    st.session_state.sow_input = data.get("sow_input", "")
     st.session_state.next_id = next_id
     st.session_state.scope_impact_proposals = data.get("scope_impact_proposals", [])
     st.session_state.scope_impact_summary = data.get("scope_impact_summary", "")
@@ -3988,6 +4269,24 @@ def render_scope_impact_analyzer():
                 st.rerun()
 
 
+def load_sample_initial_request():
+    """Populate the request widget safely before Streamlit instantiates it."""
+    st.session_state.raw_request_input = SAMPLE_INITIAL_REQUEST
+
+
+def load_sample_client_reply():
+    """Populate the reply widget safely before Streamlit instantiates it."""
+    if not st.session_state.reply_records:
+        st.session_state.reply_text_input = SAMPLE_CLIENT_REPLY
+        st.session_state.last_error_tb = ""
+        return
+    try:
+        st.session_state.reply_text_input = generate_next_sample_reply()
+        st.session_state.last_error_tb = ""
+    except Exception:
+        st.session_state.last_error_tb = traceback.format_exc()
+
+
 def reset_workspace():
     for k in (
         "raw_request_input",
@@ -3995,6 +4294,7 @@ def reset_workspace():
         "project_summary",
         "followup_msg_input",
         "draft_brief_input",
+        "sow_input",
         "json_snapshot_text",
         "last_error_tb",
     ):
@@ -4050,15 +4350,23 @@ st.divider()
 # 8. Views: Home | Analyze Request | Example Brief
 # ---------------------------------------------------------------------------
 if st.session_state.active_view == "home":
-    st.title("BriefReady — Turn Vague Client Requests into Clear Briefs")
     st.markdown(
-        '<div class="hero-sub">Audit scope ambiguity, separate blockers from confirmed specs, generate targeted client questions, and re-audit replies without losing history.</div>',
+        """<section class=\"home-hero\">
+            <div class=\"home-eyebrow\"><span class=\"material-symbols-rounded\">fact_check</span> AI-assisted scope clarity</div>
+            <div class=\"home-title\">Turn messy client requests into <span>workable project briefs.</span></div>
+            <div class=\"home-lead\">BriefReady helps you separate what the client actually asked for from what is still undecided, missing, dependent on input, or proposed as a change.</div>
+            <div class=\"home-proof-row\">
+                <div class=\"home-proof\"><span class=\"material-symbols-rounded home-icon\">format_quote</span> Evidence-linked requirements</div>
+                <div class=\"home-proof\"><span class=\"material-symbols-rounded home-icon\">rule</span> Clear scope status</div>
+                <div class=\"home-proof\"><span class=\"material-symbols-rounded home-icon\">history</span> Reply history preserved</div>
+            </div>
+        </section>""",
         unsafe_allow_html=True,
     )
 
-    cta1, cta2, cta_pad = st.columns([1.4, 1.7, 3.9])
+    cta1, cta2, cta_pad = st.columns([1.45, 1.7, 4.0])
     if cta1.button(
-        "Analyze Request",
+        "Analyze a Request",
         icon=":material/rocket_launch:",
         type="primary",
         use_container_width=True,
@@ -4066,47 +4374,97 @@ if st.session_state.active_view == "home":
         st.session_state.active_view = "analyze"
         st.rerun()
     if cta2.button(
-        "View Analyzed Example", icon=":material/visibility:", use_container_width=True
+        "Explore Example Brief", icon=":material/visibility:", use_container_width=True
     ):
         st.session_state.active_view = "example"
         st.rerun()
 
-    st.markdown("### How BriefReady Works")
-    s1, a1, s2, a2, s3 = st.columns([3, 0.55, 3, 0.55, 3])
+    st.markdown(
+        """<div class=\"home-section-kicker\">The workflow</div>
+        <div class=\"home-section-title\">How BriefReady works</div>
+        <div class=\"home-section-copy\">Move from an unstructured request to a traceable brief in a repeatable process. You stay in control of decisions and approvals at every step.</div>""",
+        unsafe_allow_html=True,
+    )
 
-    with s1:
-        st.markdown(
-            """<div class="flow-box">
-                <div class="flow-step">Step 1</div>
-                <div class="flow-title">Paste or Load Request</div>
-                <div class="flow-desc">Drop in a messy client email, chat message, or project brief—or start from a sample/example case.</div>
-            </div>""",
-            unsafe_allow_html=True,
-        )
-    with a1:
-        st.markdown('<div class="flow-arrow">→</div>', unsafe_allow_html=True)
+    steps = [
+        (
+            "01",
+            "upload_file",
+            "Bring the request together",
+            "Paste a client email or message, or load supported project documents. Keep the original request as the reference point.",
+        ),
+        (
+            "02",
+            "manage_search",
+            "Extract requirements with evidence",
+            "Turn the request into individual requirements and retain the source quote and location behind each item.",
+        ),
+        (
+            "03",
+            "fact_check",
+            "Classify the scope",
+            "Separate Confirmed, Pending, Unclear, Missing, and Future / Conditional items so uncertainty is visible.",
+        ),
+        (
+            "04",
+            "forum",
+            "Ask focused questions",
+            "Generate targeted questions for gaps and unresolved decisions instead of guessing what the client meant.",
+        ),
+        (
+            "05",
+            "difference",
+            "Re-audit every reply",
+            "Compare new replies against the original baseline, track proposed changes, and preserve the conversation history.",
+        ),
+        (
+            "06",
+            "description",
+            "Prepare the project brief",
+            "Review the structured scope, dependencies, deliverables, and change requests, then export the updated brief or snapshot.",
+        ),
+    ]
+    step_cols = st.columns(3, gap="large")
+    for i, (num, icon, title, desc) in enumerate(steps):
+        with step_cols[i % 3]:
+            card_html = f'<div class="home-step"><div class="home-step-top"><div class="home-step-num">STEP {num}</div><div class="home-step-icon"><span class="material-symbols-rounded">{icon}</span></div></div><div class="home-step-title">{title}</div><div class="home-step-desc">{desc}</div></div>'
+            st.markdown(card_html, unsafe_allow_html=True)
 
-    with s2:
-        st.markdown(
-            """<div class="flow-box">
-                <div class="flow-step">Step 2</div>
-                <div class="flow-title">Audit & Classify Scope</div>
-                <div class="flow-desc">Items are split into Confirmed, Pending, Unclear, Missing, and Future/Conditional scope with quote evidence.</div>
-            </div>""",
-            unsafe_allow_html=True,
-        )
-    with a2:
-        st.markdown('<div class="flow-arrow">→</div>', unsafe_allow_html=True)
+    st.markdown("<div style='height:26px'></div>", unsafe_allow_html=True)
+    st.markdown(
+        """<div class=\"home-section-kicker\">Built for clarity, not guesswork</div>
+        <div class=\"home-section-title\">What you can take away</div>
+        <div class=\"home-section-copy\">A useful starting point for project discussions—with evidence and unresolved decisions kept visible.</div>""",
+        unsafe_allow_html=True,
+    )
+    detail_cols = st.columns(3, gap="medium")
+    details = [
+        (
+            "inventory_2",
+            "A structured scope register",
+            "A readable list of requirements with status, evidence, dependencies, and open questions.",
+        ),
+        (
+            "shield",
+            "A visible change boundary",
+            "New requests and timeline proposals stay separate from the approved baseline until they are explicitly approved.",
+        ),
+        (
+            "ios_share",
+            "A shareable working record",
+            "Export the current brief and JSON snapshot so the team can review, continue, and audit the work.",
+        ),
+    ]
+    for col, (icon, title, desc) in zip(detail_cols, details):
+        with col:
+            detail_html = f'<div class="home-detail"><span class="material-symbols-rounded home-icon">{icon}</span><div class="home-detail-title">{title}</div><div class="home-detail-copy">{desc}</div></div>'
+            st.markdown(detail_html, unsafe_allow_html=True)
 
-    with s3:
-        st.markdown(
-            """<div class="flow-box">
-                <div class="flow-step">Step 3</div>
-                <div class="flow-title">Ask & Re-Audit Replies</div>
-                <div class="flow-desc">Generate targeted questions for open items, paste client replies, and export an updated brief or JSON snapshot.</div>
-            </div>""",
-            unsafe_allow_html=True,
-        )
+    st.markdown(
+        """<div class=\"home-bottom\"><div style=\"font-size:1.12rem;font-weight:780;margin-bottom:5px\">Start with the request. Keep the decisions traceable.</div>
+        <div style=\"opacity:.78;line-height:1.5\">BriefReady organizes the conversation; the project team and client remain responsible for confirming requirements, estimates, and approvals.</div></div>""",
+        unsafe_allow_html=True,
+    )
 
 
 elif st.session_state.active_view == "example":
@@ -4214,11 +4572,12 @@ else:
                 "1. Add the original client request in **Documents & Request**.\n2. Review the extracted scope in **Requirements**.\n3. Submit later client replies in **Documents & Request** and review detected changes in **Change Requests**."
             )
             a, b, c = st.columns(3)
-            if a.button(
-                "Load sample project", type="primary", use_container_width=True
-            ):
-                st.session_state.raw_request_input = SAMPLE_INITIAL_REQUEST
-                st.rerun()
+            a.button(
+                "Load sample project",
+                type="primary",
+                use_container_width=True,
+                on_click=load_sample_initial_request,
+            )
             if b.button("Load saved JSON snapshot", use_container_width=True):
                 open_json_loader_dialog()
             if c.button("View analyzed example", use_container_width=True):
@@ -4292,9 +4651,11 @@ else:
                 help="Supported: PDF, DOCX, XLSX, XLSM, CSV, EML, TXT, VTT, SRT. Scanned PDFs require OCR, which is not enabled.",
             )
             c1, c2 = st.columns(2)
-            if c1.button("Load sample request", use_container_width=True):
-                st.session_state.raw_request_input = SAMPLE_INITIAL_REQUEST
-                st.rerun()
+            c1.button(
+                "Load sample request",
+                use_container_width=True,
+                on_click=load_sample_initial_request,
+            )
             if c2.button(
                 "Analyze original request", type="primary", use_container_width=True
             ):
@@ -4357,15 +4718,11 @@ else:
                 if st.session_state.reply_records
                 else "Load sample client reply"
             )
-            if x1.button(sample_label, use_container_width=True):
-                if not st.session_state.reply_records:
-                    st.session_state.reply_text_input = SAMPLE_CLIENT_REPLY
-                else:
-                    try:
-                        st.session_state.reply_text_input = generate_next_sample_reply()
-                    except Exception as exc:
-                        st.error(f"Could not generate sample reply: {exc}")
-                st.rerun()
+            x1.button(
+                sample_label,
+                use_container_width=True,
+                on_click=load_sample_client_reply,
+            )
             if x2.button(
                 "Analyze this reply", type="primary", use_container_width=True
             ):
@@ -4468,10 +4825,11 @@ else:
         if not has_project:
             st.info("Your outputs will be available after the first analysis.")
         else:
-            out_q, out_brief, out_json = st.tabs(
+            out_q, out_brief, out_sow, out_json = st.tabs(
                 [
                     ":material/mail: Follow-up message",
                     ":material/description: Project brief",
+                    ":material/contract: Statement of Work",
                     ":material/data_object: JSON snapshot",
                 ]
             )
@@ -4501,6 +4859,30 @@ else:
                     mime="text/markdown",
                     use_container_width=True,
                 )
+            with out_sow:
+                st.caption(
+                    "Build a client-facing SOW from confirmed baseline scope and explicitly approved changes only. Pending changes and unresolved items are shown separately."
+                )
+                if st.button(
+                    "Generate / Refresh SOW", type="primary", use_container_width=True
+                ):
+                    st.session_state.sow_input = build_statement_of_work()
+                    st.success(
+                        "Draft SOW generated. Review every section and complete the placeholders before sharing."
+                    )
+                if not st.session_state.get("sow_input"):
+                    st.info(
+                        "Generate the SOW after reviewing the requirements and change approvals."
+                    )
+                st.text_area("Editable Statement of Work", key="sow_input", height=520)
+                if st.session_state.get("sow_input"):
+                    st.download_button(
+                        "Download Statement of Work (.md)",
+                        data=st.session_state.sow_input,
+                        file_name="briefready_statement_of_work.md",
+                        mime="text/markdown",
+                        use_container_width=True,
+                    )
             with out_json:
                 if not st.session_state.json_snapshot_text:
                     st.session_state.json_snapshot_text = build_json_snapshot()
