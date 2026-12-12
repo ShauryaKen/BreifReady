@@ -21,12 +21,13 @@ from pydantic import BaseModel, Field
 # ---------------------------------------------------------------------------
 st.set_page_config(
     page_title="BriefReady — AI Scope & Brief Auditor",
-    page_icon="📋",
     layout="wide",
 )
 
 st.markdown(
     """<style>
+@import url('https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,500,0,0');
+.material-symbols-rounded { font-family: 'Material Symbols Rounded'; font-weight: normal; font-style: normal; font-size: 1.05em; line-height: 1; vertical-align: -0.12em; display: inline-block; white-space: nowrap; }
 .sec-confirmed {
     border-left: 5px solid #22c55e;
     background: rgba(34, 197, 94, 0.14);
@@ -3645,7 +3646,7 @@ Target Items to Follow Up On:
     st.session_state.last_error_tb = ""
 
 
-@st.dialog("📥 Load JSON Snapshot")
+@st.dialog("Load JSON Snapshot")
 def open_json_loader_dialog():
     st.write(
         "Paste a previously exported BriefReady JSON snapshot below (or upload a `.json` file) to restore the full workspace state."
@@ -3750,7 +3751,7 @@ def render_scope_card(
 
     card_html = (
         f'<div class="{sec_class}">'
-        f'<span class="{badge_class}">{icon} {safe_title}</span>'
+        f'<span class="{badge_class}"><span class="material-symbols-rounded">{html.escape(str(icon))}</span> {safe_title}</span>'
         f'<div class="quote-text">"{safe_quote}" — {safe_reason}</div>'
         f"{location_block}"
         f"{initial_q_block}"
@@ -3779,66 +3780,74 @@ def render_analyzed_brief_board(
     missing_items = [i for i in active_items if i["status"] == "Missing"]
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("✅ Confirmed", len(confirmed_items))
-    m2.metric("⏳ Pending", len(pending_items))
-    m3.metric("⚠️ Unclear", len(unclear_items))
-    m4.metric("🚨 Missing", len(missing_items))
+    m1.metric(":material/check_circle: Confirmed", len(confirmed_items))
+    m2.metric(":material/schedule: Pending", len(pending_items))
+    m3.metric(":material/warning: Unclear", len(unclear_items))
+    m4.metric(":material/error: Missing", len(missing_items))
 
     if summary:
         st.markdown(f"**Project Summary:** {summary}")
 
     st.markdown(
-        f'<div class="sec-confirmed"><strong>✅ Confirmed ({len(confirmed_items)})</strong></div>',
+        f'<div class="sec-confirmed"><strong>Confirmed ({len(confirmed_items)})</strong></div>',
         unsafe_allow_html=True,
     )
     if not confirmed_items:
         st.caption("No confirmed items yet.")
     for idx, it in enumerate(confirmed_items):
         render_scope_card(
-            it, "card-confirmed", "badge-confirmed", "✅", f"{key_prefix}_c_{idx}"
+            it,
+            "card-confirmed",
+            "badge-confirmed",
+            "check_circle",
+            f"{key_prefix}_c_{idx}",
         )
 
     st.markdown(
-        f'<div class="sec-pending"><strong>⏳ Pending ({len(pending_items)})</strong></div>',
+        f'<div class="sec-pending"><strong>Pending ({len(pending_items)})</strong></div>',
         unsafe_allow_html=True,
     )
     if not pending_items:
         st.caption("No pending dependencies or awaiting approvals right now.")
     for idx, it in enumerate(pending_items):
         render_scope_card(
-            it, "card-pending", "badge-pending", "⏳", f"{key_prefix}_p_{idx}"
+            it, "card-pending", "badge-pending", "schedule", f"{key_prefix}_p_{idx}"
         )
 
     st.markdown(
-        f'<div class="sec-unclear"><strong>⚠️ Unclear ({len(unclear_items)})</strong></div>',
+        f'<div class="sec-unclear"><strong>Unclear ({len(unclear_items)})</strong></div>',
         unsafe_allow_html=True,
     )
     if not unclear_items:
         st.caption("No unclear items right now.")
     for idx, it in enumerate(unclear_items):
         render_scope_card(
-            it, "card-unclear", "badge-unclear", "⚠️", f"{key_prefix}_u_{idx}"
+            it, "card-unclear", "badge-unclear", "warning", f"{key_prefix}_u_{idx}"
         )
 
     st.markdown(
-        f'<div class="sec-missing"><strong>🚨 Missing ({len(missing_items)})</strong></div>',
+        f'<div class="sec-missing"><strong>Missing ({len(missing_items)})</strong></div>',
         unsafe_allow_html=True,
     )
     if not missing_items:
         st.caption("No missing items right now.")
     for idx, it in enumerate(missing_items):
         render_scope_card(
-            it, "card-missing", "badge-missing", "🚨", f"{key_prefix}_m_{idx}"
+            it, "card-missing", "badge-missing", "error", f"{key_prefix}_m_{idx}"
         )
 
     if future_items:
         st.markdown(
-            f'<div class="sec-future"><strong>🔮 Future / Conditional Scope ({len(future_items)})</strong></div>',
+            f'<div class="sec-future"><strong>Future / Conditional Scope ({len(future_items)})</strong></div>',
             unsafe_allow_html=True,
         )
         for idx, f_it in enumerate(future_items):
             render_scope_card(
-                f_it, "card-future", "badge-future", "🔮", f"{key_prefix}_f_{idx}"
+                f_it,
+                "card-future",
+                "badge-future",
+                "auto_awesome",
+                f"{key_prefix}_f_{idx}",
             )
 
 
@@ -4008,7 +4017,8 @@ def reset_workspace():
 nav_home, nav_analyze, nav_example, nav_spacer = st.columns([1.1, 1.5, 1.5, 4.9])
 
 if nav_home.button(
-    "🏠 Home",
+    "Home",
+    icon=":material/home:",
     type="primary" if st.session_state.active_view == "home" else "secondary",
     use_container_width=True,
 ):
@@ -4016,7 +4026,8 @@ if nav_home.button(
     st.rerun()
 
 if nav_analyze.button(
-    "🔍 Analyze Request",
+    "Analyze Request",
+    icon=":material/search:",
     type="primary" if st.session_state.active_view == "analyze" else "secondary",
     use_container_width=True,
 ):
@@ -4024,7 +4035,8 @@ if nav_analyze.button(
     st.rerun()
 
 if nav_example.button(
-    "📌 Example Brief",
+    "Example Brief",
+    icon=":material/push_pin:",
     type="primary" if st.session_state.active_view == "example" else "secondary",
     use_container_width=True,
 ):
@@ -4038,17 +4050,24 @@ st.divider()
 # 8. Views: Home | Analyze Request | Example Brief
 # ---------------------------------------------------------------------------
 if st.session_state.active_view == "home":
-    st.title("📋 BriefReady — Turn Vague Client Requests into Clear Briefs")
+    st.title("BriefReady — Turn Vague Client Requests into Clear Briefs")
     st.markdown(
         '<div class="hero-sub">Audit scope ambiguity, separate blockers from confirmed specs, generate targeted client questions, and re-audit replies without losing history.</div>',
         unsafe_allow_html=True,
     )
 
     cta1, cta2, cta_pad = st.columns([1.4, 1.7, 3.9])
-    if cta1.button("🚀 Analyze Request", type="primary", use_container_width=True):
+    if cta1.button(
+        "Analyze Request",
+        icon=":material/rocket_launch:",
+        type="primary",
+        use_container_width=True,
+    ):
         st.session_state.active_view = "analyze"
         st.rerun()
-    if cta2.button("👀 View Analyzed Example", use_container_width=True):
+    if cta2.button(
+        "View Analyzed Example", icon=":material/visibility:", use_container_width=True
+    ):
         st.session_state.active_view = "example"
         st.rerun()
 
@@ -4095,7 +4114,7 @@ elif st.session_state.active_view == "example":
 
     head_l, head_r = st.columns([3.5, 1.5])
     with head_l:
-        st.title("📌 Analyzed Example Brief")
+        st.title("Analyzed Example Brief")
         st.caption(
             "Pre-analyzed sample showing how BriefReady breaks down a vague client portal request into structured scope buckets."
         )
@@ -4142,7 +4161,7 @@ elif st.session_state.active_view == "example":
 
 else:
     # Active View: project workspace
-    st.title("📋 BriefReady")
+    st.title("BriefReady")
     st.caption(
         "Your project workspace — understand the brief, resolve questions, review changes, and prepare the SOW."
     )
@@ -4180,11 +4199,11 @@ else:
 
     tab_overview, tab_documents, tab_requirements, tab_changes, tab_outputs = st.tabs(
         [
-            "🏠 Overview",
-            "📁 Documents & Request",
-            "🧩 Requirements",
-            "🔄 Change Requests",
-            "📤 Outputs & Export",
+            ":material/home: Overview",
+            ":material/folder_open: Documents & Request",
+            ":material/checklist: Requirements",
+            ":material/sync_alt: Change Requests",
+            ":material/file_download: Outputs & Export",
         ]
     )
 
@@ -4285,7 +4304,7 @@ else:
                     "Client Request",
                 )
                 for note in notes:
-                    st.caption(f"✓ {note}")
+                    st.caption(f":material/check_circle: {note}")
                 for warning in warnings:
                     st.warning(warning)
                 if not combined_request.strip():
@@ -4354,7 +4373,7 @@ else:
                     st.session_state.reply_text_input, reply_uploads, "Client Reply"
                 )
                 for note in notes:
-                    st.caption(f"✓ {note}")
+                    st.caption(f":material/check_circle: {note}")
                 for warning in warnings:
                     st.warning(warning)
                 if not combined_reply.strip():
@@ -4394,9 +4413,13 @@ else:
             else:
                 st.caption("Select the items you want to ask the client about.")
                 selected = []
-                icons = {"Pending": "⏳", "Unclear": "⚠️", "Missing": "❓"}
+                icons = {
+                    "Pending": ":material/schedule:",
+                    "Unclear": ":material/warning:",
+                    "Missing": ":material/help:",
+                }
                 for item in open_problems:
-                    label = f"{icons.get(item.get('status'), '•')} **{item.get('title', 'Untitled')}** — {item.get('status')}"
+                    label = f"{icons.get(item.get('status'), '')} **{item.get('title', 'Untitled')}** — {item.get('status')}"
                     if st.checkbox(label, key=f"workspace_prob_{item['id']}"):
                         selected.append(item)
                 st.radio(
@@ -4446,7 +4469,11 @@ else:
             st.info("Your outputs will be available after the first analysis.")
         else:
             out_q, out_brief, out_json = st.tabs(
-                ["✉️ Follow-up message", "📄 Project brief", "🧩 JSON snapshot"]
+                [
+                    ":material/mail: Follow-up message",
+                    ":material/description: Project brief",
+                    ":material/data_object: JSON snapshot",
+                ]
             )
             with out_q:
                 st.caption(

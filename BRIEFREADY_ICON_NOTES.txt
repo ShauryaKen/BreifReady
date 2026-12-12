@@ -1,0 +1,5 @@
+BriefReady icon system
+
+The interface uses Streamlit Material Symbols shortcodes (for example :material/home:, :material/search:, and :material/check_circle:) plus Material Symbols Rounded for inline status labels. No custom favicon or local icon image assets are included.
+
+Material Symbols: https://fonts.google.com/icons
