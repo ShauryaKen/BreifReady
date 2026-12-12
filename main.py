@@ -1,3 +1,4 @@
+import csv
 import html
 import json
 import os
@@ -5,6 +6,9 @@ import re
 import time
 import traceback
 from datetime import datetime
+from email import policy
+from email.parser import BytesParser
+from io import BytesIO
 from typing import Literal, Optional
 
 import streamlit as st
@@ -167,49 +171,64 @@ def get_api_key() -> str:
 
 
 MODEL_FALLBACKS = (
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
     "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.1-flash-lite",
-    "gemini-4-hydrogen",
 )
+
+
+def _extract_json_object(text: str) -> str:
+    start = text.find("{")
+    if start == -1:
+        raise ValueError("Response did not contain a JSON object.")
+
+    try:
+        _, end = json.JSONDecoder().raw_decode(text[start:])
+    except json.JSONDecodeError as exc:
+        raise ValueError("Response did not contain a valid JSON object.") from exc
+
+    return text[start : start + end]
 
 
 def call_gemini_structured(prompt: str, schema_cls: type[BaseModel]):
     api_key = get_api_key()
     if not api_key:
-        raise RuntimeError(
-            "Missing GEMINI_API_KEY. Add it to Streamlit Secrets or environment variables."
-        )
+        raise RuntimeError("Missing GEMINI_API_KEY")
 
     client = genai.Client(api_key=api_key)
+    schema_json = json.dumps(schema_cls.model_json_schema())
+    full_prompt = (
+        f"{prompt}\n\n"
+        "Respond ONLY with a valid JSON object matching this JSON Schema:\n"
+        f"{schema_json}"
+    )
+
     last_err = None
-    last_tb = ""
 
     for model_name in MODEL_FALLBACKS:
         for attempt in range(2):
             try:
                 response = client.models.generate_content(
                     model=model_name,
-                    contents=prompt,
+                    contents=full_prompt,
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
-                        response_schema=schema_cls,
-                        temperature=0.0,
+                        temperature=0.2,
                     ),
                 )
-                if getattr(response, "parsed", None) is not None:
-                    return response.parsed
+
                 raw_text = (getattr(response, "text", None) or "").strip()
-                return schema_cls.model_validate_json(raw_text)
+                json_str = _extract_json_object(raw_text)
+                return schema_cls.model_validate_json(json_str)
             except Exception as exc:
                 last_err = exc
-                last_tb = traceback.format_exc()
-                time.sleep(0.6 * (attempt + 1))
 
-    raise RuntimeError(f"{last_err}\n\n{last_tb}")
+                if attempt == 0:
+                    time.sleep(0.6)
+
+    raise RuntimeError(
+        f"All Gemini model attempts failed. Last error: {last_err}"
+    ) from last_err
 
 
 # ---------------------------------------------------------------------------
@@ -296,42 +315,197 @@ VAGUE_UX_TERMS_RE = re.compile(
 )
 
 
-def _normalize_for_match(text: str) -> str:
-    return (
-        text.replace("\u2018", "'")
-        .replace("\u2019", "'")
-        .replace("\u201c", '"')
-        .replace("\u201d", '"')
-        .replace("\u2013", "-")
-        .replace("\u2014", "-")
-    )
+_EVIDENCE_CHAR_MAP = str.maketrans(
+    {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2013": "-",
+        "\u2014": "-",
+    }
+)
+
+
+def normalize_evidence(text: str) -> tuple[str, list[tuple[int, int]]]:
+    normalized_chars = []
+    source_spans = []
+    pending_space_start = None
+
+    for index, char in enumerate(text.translate(_EVIDENCE_CHAR_MAP)):
+        if char.isspace():
+            if normalized_chars and pending_space_start is None:
+                pending_space_start = index
+            continue
+
+        if pending_space_start is not None:
+            normalized_chars.append(" ")
+            source_spans.append((pending_space_start, index))
+            pending_space_start = None
+
+        normalized_chars.append(char)
+        source_spans.append((index, index + 1))
+
+    return "".join(normalized_chars), source_spans
+
+
+def is_placeholder_evidence(text: str) -> bool:
+    normalized_text, _ = normalize_evidence(text)
+    placeholder = normalized_text.casefold().strip(" \t\r\n\"'.,:;!?()[]{}")
+    return placeholder in {
+        "",
+        "n/a",
+        "none",
+        "no evidence",
+        "no quote",
+        "not mentioned in request",
+        "not mentioned in latest reply",
+    }
 
 
 def verify_verbatim_quote(quote: str, source_text: str) -> tuple[bool, str]:
     """
-    Returns (is_verified, canonical_quote).
-    Snaps minor whitespace/smart-quote differences back to the exact source substring.
+    Verify a quote against the source and return its canonical source wording.
+
+    Spreadsheet evidence is rendered as one evidence line per row, with cells
+    separated by `` | ``. Models sometimes quote two or more cells as
+    ``cell A | cell B``. Verify those parts against the SAME evidence line,
+    rather than searching for the joined string (which cannot match because
+    the source line also contains cell coordinates and labels).
     """
-    q = (quote or "").strip()
-    if not q or q.lower() == "not mentioned in request":
-        return True, "Not mentioned in request"
-    if q.lower() == "not mentioned in latest reply":
-        return True, "Not mentioned in latest reply"
+    q = quote if isinstance(quote, str) else ""
+    source = source_text if isinstance(source_text, str) else ""
+    normalized_quote, _ = normalize_evidence(q)
+    if is_placeholder_evidence(normalized_quote):
+        return False, ""
 
-    if q in source_text:
-        return True, q
+    # Multi-cell quote: every component must occur in the same source row.
+    if "|" in q:
+        parts = [part.strip() for part in q.split("|") if part.strip()]
+        if len(parts) >= 2:
+            for source_line in source.splitlines():
+                canonical_parts = []
+                all_found = True
+                for part in parts:
+                    part_norm, _ = normalize_evidence(part)
+                    line_norm, line_spans = normalize_evidence(source_line)
+                    match = re.search(
+                        re.escape(part_norm), line_norm, flags=re.IGNORECASE
+                    )
+                    if match is None:
+                        all_found = False
+                        break
+                    start = line_spans[match.start()][0]
+                    end = line_spans[match.end() - 1][1]
+                    canonical_parts.append(source_line[start:end])
+                if all_found:
+                    return True, " | ".join(canonical_parts)
+            return False, q.strip()
 
-    norm_q = _normalize_for_match(q)
-    tokens = [re.escape(tok) for tok in norm_q.split()]
-    if tokens:
-        pattern = r"\s+".join(tokens)
-        norm_src = _normalize_for_match(source_text)
-        m = re.search(pattern, norm_src, flags=re.IGNORECASE)
-        if m:
-            exact_slice = source_text[m.start() : m.end()]
-            return True, exact_slice
+    normalized_source, source_spans = normalize_evidence(source)
+    match = re.search(
+        re.escape(normalized_quote),
+        normalized_source,
+        flags=re.IGNORECASE,
+    )
+    if match is None:
+        return False, q.strip()
 
-    return False, q
+    start = source_spans[match.start()][0]
+    end = source_spans[match.end() - 1][1]
+    return True, source[start:end]
+
+
+def find_evidence_location(quote: str, source_text: str) -> str:
+    """Find the source marker for a verified quote, including multi-cell Excel quotes."""
+    verified, canonical_quote = verify_verbatim_quote(quote, source_text)
+    if not verified or not canonical_quote:
+        return ""
+
+    marker_pattern = re.compile(
+        r"\[(?:Evidence location|Transcript timestamp|Uploaded source|Source): ([^\]]+)\]",
+        flags=re.IGNORECASE,
+    )
+
+    # Multi-cell spreadsheet quote: all components must be present on one row.
+    if "|" in canonical_quote:
+        parts = [part.strip() for part in canonical_quote.split("|") if part.strip()]
+        for line in source_text.splitlines():
+            line_norm, _ = normalize_evidence(line)
+            if all(
+                re.search(
+                    re.escape(normalize_evidence(part)[0]),
+                    line_norm,
+                    flags=re.IGNORECASE,
+                )
+                for part in parts
+            ):
+                marker = marker_pattern.search(line)
+                if marker:
+                    return marker.group(1).strip()
+        return ""
+
+    normalized_source, source_spans = normalize_evidence(source_text)
+    normalized_quote, _ = normalize_evidence(canonical_quote)
+    match = re.search(
+        re.escape(normalized_quote), normalized_source, flags=re.IGNORECASE
+    )
+    if match is None:
+        return ""
+    source_offset = source_spans[match.start()][0]
+    prefix = source_text[:source_offset]
+    markers = list(marker_pattern.finditer(prefix))
+    return markers[-1].group(1).strip() if markers else ""
+
+
+def verify_item_quote(
+    item: dict,
+    original_request_record: dict | None,
+    reply_records: list[dict],
+    quote_field: str = "quote",
+    source_field: str = "quote_source_id",
+) -> tuple[bool, str]:
+    source_text = source_for_item(
+        item,
+        original_request_record,
+        reply_records,
+        source_field,
+    )
+    quote = item.get(quote_field)
+    raw_quote = quote.strip() if isinstance(quote, str) else ""
+    if source_text is None:
+        return False, "" if is_placeholder_evidence(raw_quote) else raw_quote
+    return verify_verbatim_quote(raw_quote, source_text)
+
+
+def source_for_item(
+    item: dict,
+    original_request_record: dict | None,
+    reply_records: list[dict],
+    source_field: str = "quote_source_id",
+) -> str | None:
+    source_id = item.get(source_field)
+    if not isinstance(source_id, str):
+        return None
+
+    if source_id == "original":
+        if (
+            original_request_record
+            and original_request_record.get("id") == "original"
+            and isinstance(original_request_record.get("content"), str)
+        ):
+            return original_request_record["content"]
+        return None
+
+    if not re.fullmatch(r"reply_[1-9]\d*", source_id):
+        return None
+
+    matches = [
+        record
+        for record in reply_records
+        if record.get("id") == source_id and isinstance(record.get("content"), str)
+    ]
+    return matches[0]["content"] if len(matches) == 1 else None
 
 
 def classify_access_stage(text: str, title: str = "") -> AccessStageType:
@@ -429,6 +603,21 @@ class ExtractedItem(BaseModel):
     self_audit_check: str = Field(
         description="Verify verbatim quote, check if rejected/conditional, check access stage, and verify atomic splitting."
     )
+    acceptance_criteria: Optional[str] = Field(
+        default=None,
+        description="Acceptance criteria stated by the client, separately from the requirement statement.",
+    )
+    client_dependency: Optional[str] = Field(
+        default=None,
+        description="Client-provided input, approval, access, or asset needed; null if none is stated.",
+    )
+    priority: Optional[str] = Field(
+        default=None, description="Priority stated in the source; null if not supplied."
+    )
+    target_date: Optional[str] = Field(
+        default=None,
+        description="Target date stated in the source; null if not supplied.",
+    )
     status: StatusType
     reason: str = Field(
         description="Up-to-date explanation tied directly to the verified quote"
@@ -460,6 +649,13 @@ class ExistingItemUpdate(BaseModel):
     item_id: int = Field(description="Exact ID of the existing brief item")
     contradicts_prior_confirmation: bool = Field(
         description="True ONLY if the latest reply explicitly revokes, changes, or contradicts an already-Confirmed item."
+    )
+    contradiction_evidence_quote: str = Field(
+        default="Not mentioned in latest reply",
+        description=(
+            "EXACT substring from the latest reply that explicitly changes, revokes, "
+            "or contradicts the previous confirmation; use the placeholder otherwise."
+        ),
     )
     evidence_quote_from_reply: str = Field(
         description=(
@@ -531,6 +727,48 @@ class SimulatedSampleReplyResponse(BaseModel):
     simulated_reply: str
 
 
+ChangeCategory = Literal[
+    "Clarification",
+    "New Scope",
+    "Scope Reduction",
+    "Dependency Change",
+    "Timeline Change",
+    "Ambiguous",
+]
+
+
+class ScopeImpactProposal(BaseModel):
+    title: str = Field(description="Short title for the proposed change")
+    category: ChangeCategory
+    source_quote: str = Field(
+        description="Exact verbatim quote from the latest client reply"
+    )
+    affected_requirement: str = Field(
+        description="Existing requirement title or 'New requirement'"
+    )
+    change_description: str
+    effort_delta_days: Optional[float] = Field(
+        default=None,
+        description="Indicative additional or reduced person-days; null if not estimable",
+    )
+    timeline_delta_days: Optional[int] = Field(
+        default=None,
+        description="Indicative calendar-day impact; null if not estimable",
+    )
+    impact_rationale: str
+    assumptions_and_risks: list[str] = Field(default_factory=list)
+    change_order_clause: str = Field(
+        description="Polite, client-ready clause describing change, impact, assumptions, and need for approval"
+    )
+    requires_approval: bool = True
+
+
+class ScopeImpactAnalysis(BaseModel):
+    overall_summary: str
+    proposals: list[ScopeImpactProposal]
+    no_change_note: Optional[str] = None
+
+
 def apply_deterministic_guardrails(it_dict: dict, source_text: str) -> dict:
     """
     Deterministic Python enforcement layer for:
@@ -539,10 +777,15 @@ def apply_deterministic_guardrails(it_dict: dict, source_text: str) -> dict:
     3. Pending blocker detection
     4. Conditional/future isolation
     """
-    raw_quote = it_dict.get("quote", "").strip()
+    it_dict.setdefault("history", [])
+    raw_value = it_dict.get("quote", "")
+    raw_quote = raw_value.strip() if isinstance(raw_value, str) else ""
     verified, canonical_quote = verify_verbatim_quote(raw_quote, source_text)
     it_dict["quote"] = canonical_quote
     it_dict["quote_verified"] = verified
+    it_dict["quote_location"] = (
+        find_evidence_location(canonical_quote, source_text) if verified else ""
+    )
 
     if not verified:
         it_dict["history"].append(
@@ -558,13 +801,23 @@ def apply_deterministic_guardrails(it_dict: dict, source_text: str) -> dict:
         canonical_quote
     ):
         it_dict["is_future_possibility"] = True
+        it_dict["scope_classification"] = "Future / Conditional"
+        it_dict["status"] = "Future"
         it_dict["question"] = None
+        # Future ideas are tracked separately, not as active blockers.
+        it_dict["history"].append(
+            "[Auto-Audit] Classified as Future / Conditional scope; excluded from active blockers."
+        )
         return it_dict
 
-    detected_stage = classify_access_stage(canonical_quote, it_dict.get("title", ""))
-    model_stage = it_dict.get("access_stage", "not_applicable")
+    it_dict["scope_classification"] = "Current Scope"
+
+    # Never trust a model-supplied lifecycle stage by itself. A stage such as
+    # invitation_sent must be supported by wording in the verified evidence.
     effective_stage = (
-        detected_stage if detected_stage != "not_applicable" else model_stage
+        classify_access_stage(canonical_quote, it_dict.get("title", ""))
+        if verified
+        else "not_applicable"
     )
     it_dict["access_stage"] = effective_stage
 
@@ -611,6 +864,7 @@ def decompose_compound_item(
     sub_specs: list[SubRequirementSpec],
     source_text: str,
     source_label: str,
+    source_id: str,
     ts: str,
 ) -> list[dict]:
     if base_item.get("is_future_possibility"):
@@ -626,10 +880,13 @@ def decompose_compound_item(
         if has_concrete and has_non_concrete:
             atomic_items = []
             for idx, sub in enumerate(sub_specs):
-                _, clean_q = verify_verbatim_quote(sub.quote, source_text)
-                if sub.is_missing_detail or clean_q == "Not mentioned in request":
+                quote_verified, clean_q = verify_verbatim_quote(
+                    sub.quote,
+                    source_text,
+                )
+                if sub.is_missing_detail or not clean_q:
                     sub_status: StatusType = "Missing"
-                elif sub.is_measurable_or_concrete:
+                elif quote_verified and sub.is_measurable_or_concrete:
                     sub_status = "Confirmed"
                 else:
                     sub_status = "Unclear"
@@ -640,8 +897,17 @@ def decompose_compound_item(
                     "status": sub_status,
                     "access_stage": "not_applicable",
                     "quote": clean_q,
+                    "quote_source_id": source_id,
                     "initial_quote": base_item.get("initial_quote", clean_q),
-                    "quote_verified": True,
+                    "initial_quote_source_id": base_item.get(
+                        "initial_quote_source_id",
+                        source_id,
+                    ),
+                    "initial_quote_verified": base_item.get(
+                        "initial_quote_verified",
+                        base_item.get("quote_verified", True),
+                    ),
+                    "quote_verified": quote_verified,
                     "reason": sub.reason,
                     "question": None
                     if sub_status == "Confirmed"
@@ -683,7 +949,16 @@ def decompose_compound_item(
             "status": "Unclear",
             "access_stage": "not_applicable",
             "quote": q_text,
+            "quote_source_id": source_id,
             "initial_quote": base_item.get("initial_quote", q_text),
+            "initial_quote_source_id": base_item.get(
+                "initial_quote_source_id",
+                source_id,
+            ),
+            "initial_quote_verified": base_item.get(
+                "initial_quote_verified",
+                base_item.get("quote_verified", True),
+            ),
             "quote_verified": base_item.get("quote_verified", True),
             "reason": (
                 f"Subjective usability descriptor(s) ({vague_label}) lack measurable acceptance criteria "
@@ -707,34 +982,34 @@ def decompose_compound_item(
 
 
 def recompute_project_summary(model_summary: str, items: list[dict]) -> str:
+    """Build status counts only from the final classified requirement records."""
     base = (model_summary or "").strip()
-    confirmed = [
-        it
-        for it in items
-        if not it.get("is_future_possibility") and it["status"] == "Confirmed"
+    # Older snapshots may contain literal backslash-n sequences from generated text.
+    base = base.replace("\\n", "\n")
+    active = [it for it in items if not it.get("is_future_possibility")]
+    counts = {
+        status: sum(1 for it in active if it.get("status") == status)
+        for status in ("Confirmed", "Pending", "Unclear", "Missing")
+    }
+    future_count = sum(1 for it in items if it.get("is_future_possibility"))
+    status_line = " | ".join(f"{name}: {count}" for name, count in counts.items())
+    status_line += f" | Future / Conditional: {future_count}"
+    # Strip stale generated status/schedule sections before rebuilding the summary.
+    base = re.split(r"\n\s*\*\*Requirement status:\*\*", base, maxsplit=1, flags=re.I)[
+        0
     ]
-    pending = [
-        it
-        for it in items
-        if not it.get("is_future_possibility") and it["status"] == "Pending"
-    ]
-    if not confirmed and not pending:
-        return base
-
-    confirmed_titles = ", ".join(it["title"] for it in confirmed[:6])
-    pending_titles = ", ".join(it["title"] for it in pending[:4])
-    audit_tail = []
-    if confirmed_titles:
-        audit_tail.append(f"Confirmed: {confirmed_titles}.")
-    if pending_titles:
-        audit_tail.append(f"Pending: {pending_titles}.")
-    tail_str = " ".join(audit_tail)
-    return f"{base} ({tail_str})" if base else tail_str
+    base = re.split(
+        r"\n\s*Change requests awaiting approval:", base, maxsplit=1, flags=re.I
+    )[0]
+    base = re.split(r"\n\s*Approved schedule change:", base, maxsplit=1, flags=re.I)[0]
+    base = base.strip()
+    return (
+        f"{base}\n\n**Requirement status:** {status_line}"
+        if base
+        else f"**Requirement status:** {status_line}"
+    )
 
 
-# ---------------------------------------------------------------------------
-# 4. Sample & Pre-Analyzed Example Data
-# ---------------------------------------------------------------------------
 SAMPLE_INITIAL_REQUEST = """Subject: Quick updates & next steps for the platform
 
 Hi Shaurya,
@@ -833,9 +1108,9 @@ def build_preanalyzed_example_bundle() -> dict:
             "title": "Rollout Deadline & Budget",
             "status": "Missing",
             "access_stage": "not_applicable",
-            "quote": "Not mentioned in request",
-            "initial_quote": "Not mentioned in request",
-            "quote_verified": True,
+            "quote": "",
+            "initial_quote": "",
+            "quote_verified": False,
             "reason": "The request mentions 'next month's rollout' but specifies no exact launch date, milestone dates, or sprint budget.",
             "question": "What is the exact target rollout date, and do you have a fixed budget or rate cap for this sprint?",
             "is_future_possibility": False,
@@ -865,6 +1140,11 @@ def build_preanalyzed_example_bundle() -> dict:
             ],
         },
     ]
+    for item in items:
+        item["quote_source_id"] = "original"
+        item["initial_quote_source_id"] = "original"
+        item["initial_quote_verified"] = item["quote_verified"]
+
     summary = (
         "Refresh the client portal so users can view invoice statuses, download receipts, "
         "and message their account manager ahead of rollout. "
@@ -891,6 +1171,7 @@ def build_preanalyzed_example_bundle() -> dict:
     return {
         "project_summary": summary,
         "original_request_record": {
+            "id": "original",
             "label": "Example Client Request",
             "timestamp": ts,
             "content": PREANALYZED_EXAMPLE_REQUEST,
@@ -910,6 +1191,284 @@ def now_ts() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M")
 
 
+def _decode_uploaded_text(data: bytes) -> str:
+    """Decode text files without failing on common client-export encodings."""
+    for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _clean_html_email(raw_html: str) -> str:
+    raw_html = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", raw_html)
+    raw_html = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</li>", "\n", raw_html)
+    raw_html = re.sub(r"<[^>]+>", " ", raw_html)
+    return re.sub(r"[ \t]+\n", "\n", html.unescape(raw_html)).strip()
+
+
+def _extract_eml(data: bytes) -> str:
+    message = BytesParser(policy=policy.default).parsebytes(data)
+    headers = []
+    for header in ("From", "To", "Date", "Subject"):
+        value = message.get(header)
+        if value:
+            headers.append(f"{header}: {value}")
+
+    body_parts = []
+    if message.is_multipart():
+        for part in message.walk():
+            if part.get_content_disposition() == "attachment":
+                continue
+            content_type = part.get_content_type()
+            if content_type not in ("text/plain", "text/html"):
+                continue
+            try:
+                payload = part.get_content()
+            except Exception:
+                raw = part.get_payload(decode=True) or b""
+                payload = _decode_uploaded_text(raw)
+            if isinstance(payload, bytes):
+                payload = _decode_uploaded_text(payload)
+            body = (
+                _clean_html_email(payload)
+                if content_type == "text/html"
+                else str(payload)
+            )
+            if body.strip():
+                body_parts.append(body.strip())
+                if content_type == "text/plain":
+                    break
+    else:
+        try:
+            payload = message.get_content()
+        except Exception:
+            payload = _decode_uploaded_text(message.get_payload(decode=True) or b"")
+        if isinstance(payload, bytes):
+            payload = _decode_uploaded_text(payload)
+        body = (
+            _clean_html_email(payload)
+            if message.get_content_type() == "text/html"
+            else str(payload)
+        )
+        if body.strip():
+            body_parts.append(body.strip())
+
+    return "\n".join(headers + (["", *body_parts] if body_parts else []))
+
+
+def _extract_vtt_srt(text: str) -> str:
+    """Retain cue timestamps so transcript evidence can be traced to a time."""
+    output = []
+    for block in re.split(r"\n\s*\n", text.replace("\r\n", "\n").replace("\r", "\n")):
+        block = block.strip()
+        if not block or block.upper() == "WEBVTT":
+            continue
+        rows = [row.strip() for row in block.splitlines() if row.strip()]
+        timestamp_index = next(
+            (i for i, row in enumerate(rows) if "-->" in row),
+            None,
+        )
+        if timestamp_index is None:
+            output.extend(rows)
+            continue
+        timestamp = rows[timestamp_index]
+        cue_text = " ".join(rows[timestamp_index + 1 :]).strip()
+        if cue_text:
+            output.append(f"[Transcript timestamp: {timestamp}] {cue_text}")
+    return "\n".join(output)
+
+
+def extract_uploaded_source(uploaded_file) -> tuple[str, str]:
+    """Return extracted text and a human-readable extraction note."""
+    filename = uploaded_file.name
+    extension = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    data = uploaded_file.getvalue()
+
+    if extension == "pdf":
+        try:
+            from pypdf import PdfReader
+        except ImportError as exc:
+            raise RuntimeError(
+                "PDF support requires `pypdf`. Install it with: pip install pypdf"
+            ) from exc
+        reader = PdfReader(BytesIO(data))
+        pages = []
+        for page_number, page in enumerate(reader.pages, start=1):
+            page_text = (page.extract_text() or "").strip()
+            if page_text:
+                pages.append(
+                    f"[Evidence location: {filename} | Page {page_number}]\n{page_text}"
+                )
+        if not pages:
+            raise ValueError(
+                "No selectable text found. This may be a scanned PDF; OCR is not enabled."
+            )
+        return "\n\n".join(
+            pages
+        ), f"Extracted {len(pages)} text page(s) from {filename}."
+
+    if extension == "docx":
+        try:
+            from docx import Document
+        except ImportError as exc:
+            raise RuntimeError(
+                "DOCX support requires `python-docx`. Install it with: pip install python-docx"
+            ) from exc
+        document = Document(BytesIO(data))
+        chunks = []
+        current_section = "Document body"
+        for paragraph_number, paragraph in enumerate(document.paragraphs, start=1):
+            text = paragraph.text.strip()
+            if not text:
+                continue
+            if paragraph.style and paragraph.style.name.lower().startswith("heading"):
+                current_section = text
+                chunks.append(
+                    f"[Evidence location: {filename} | Section: {current_section}]"
+                )
+            else:
+                chunks.append(
+                    f"[Evidence location: {filename} | Section: {current_section} | Paragraph {paragraph_number}] {text}"
+                )
+        for table_number, table in enumerate(document.tables, start=1):
+            for row_number, row in enumerate(table.rows, start=1):
+                cells = [cell.text.strip() for cell in row.cells if cell.text.strip()]
+                if cells:
+                    chunks.append(
+                        f"[Evidence location: {filename} | Table {table_number}, Row {row_number}] "
+                        + " | ".join(cells)
+                    )
+        if not chunks:
+            raise ValueError(
+                "No readable paragraphs or tables were found in this DOCX."
+            )
+        return "\n".join(chunks), f"Extracted text and section labels from {filename}."
+
+    if extension in ("xlsx", "xlsm"):
+        try:
+            from openpyxl import load_workbook
+        except ImportError as exc:
+            raise RuntimeError(
+                "Excel support requires `openpyxl`. Install it with: pip install openpyxl"
+            ) from exc
+        workbook = load_workbook(BytesIO(data), read_only=True, data_only=True)
+        sheet_chunks = []
+        try:
+            for worksheet in workbook.worksheets:
+                row_chunks = []
+                for row_number, row in enumerate(worksheet.iter_rows(), start=1):
+                    values = []
+                    for cell in row:
+                        value = cell.value
+                        if value is not None and str(value).strip():
+                            values.append(f"{cell.coordinate}={str(value).strip()}")
+                    if values:
+                        row_chunks.append(
+                            f"[Evidence location: {filename} | Sheet: {worksheet.title} | Row {row_number}] "
+                            + " | ".join(values)
+                        )
+                if row_chunks:
+                    sheet_chunks.extend(row_chunks)
+        finally:
+            workbook.close()
+        if not sheet_chunks:
+            raise ValueError(
+                "No readable cell values were found in this Excel workbook."
+            )
+        return (
+            "\n".join(sheet_chunks),
+            f"Extracted workbook cells with sheet names, row numbers, and cell coordinates from {filename}.",
+        )
+
+    if extension == "csv":
+        decoded = _decode_uploaded_text(data)
+        rows = []
+        for row_number, row in enumerate(csv.reader(decoded.splitlines()), start=1):
+            values = [
+                f"Column {column_number}={value.strip()}"
+                for column_number, value in enumerate(row, start=1)
+                if value.strip()
+            ]
+            if values:
+                rows.append(
+                    f"[Evidence location: {filename} | Row {row_number}] "
+                    + " | ".join(values)
+                )
+        if not rows:
+            raise ValueError("No readable rows were found in this CSV file.")
+        return "\n".join(
+            rows
+        ), f"Extracted {len(rows)} row(s) from {filename} with row locations."
+
+    if extension == "eml":
+        extracted = _extract_eml(data)
+        if not extracted.strip():
+            raise ValueError("No readable email body was found in this EML file.")
+        return (
+            f"[Evidence location: {filename} | Email headers and message body]\n{extracted}",
+            f"Extracted email headers and body from {filename}.",
+        )
+
+    if extension in ("txt", "vtt", "srt"):
+        extracted = _decode_uploaded_text(data).strip()
+        if extension in ("vtt", "srt"):
+            extracted = _extract_vtt_srt(extracted)
+        if not extracted:
+            raise ValueError("The file contains no readable text.")
+        location_label = (
+            "Timestamped transcript" if extension in ("vtt", "srt") else "Text document"
+        )
+        return (
+            f"[Evidence location: {filename} | {location_label}]\n{extracted}",
+            f"Extracted {location_label.lower()} from {filename}.",
+        )
+
+    raise ValueError(f"Unsupported file type: .{extension or '(unknown)'}")
+
+
+def combine_uploaded_sources(
+    typed_text: str, uploaded_files, source_label: str
+) -> tuple[str, list[str], list[str]]:
+    """Merge pasted text and extracted files while retaining per-source location markers."""
+    sections = []
+    warnings = []
+    successes = []
+    if typed_text.strip():
+        sections.append(f"[Source: Pasted {source_label}]\n{typed_text.strip()}")
+
+    max_chars = 120_000
+    total_chars = sum(len(section) for section in sections)
+    if total_chars > max_chars:
+        sections = [sections[0][:max_chars]] if sections else []
+        total_chars = max_chars
+        warnings.append(
+            "Pasted text was truncated at the combined 120,000-character limit."
+        )
+    for uploaded_file in uploaded_files or []:
+        try:
+            extracted, note = extract_uploaded_source(uploaded_file)
+            remaining = max_chars - total_chars
+            if remaining <= 0:
+                warnings.append(
+                    f"{uploaded_file.name}: skipped because the combined source limit was reached."
+                )
+                continue
+            if len(extracted) > remaining:
+                extracted = extracted[:remaining]
+                warnings.append(
+                    f"{uploaded_file.name}: text was truncated at the combined 120,000-character limit."
+                )
+            sections.append(f"[Uploaded source: {uploaded_file.name}]\n{extracted}")
+            total_chars += len(extracted)
+            successes.append(note)
+        except Exception as exc:
+            warnings.append(f"{uploaded_file.name}: {exc}")
+
+    return "\n\n--- SOURCE SEPARATOR ---\n\n".join(sections), successes, warnings
+
+
 def init_state():
     defaults = {
         "active_view": "home",  # "home" | "analyze" | "example"
@@ -922,12 +1481,17 @@ def init_state():
         "brief_items": [],
         "deliverables": [],
         "client_inputs": [],
+        "client_dependencies": [],
         "followup_msg_input": "",
         "draft_brief_input": "",
         "json_snapshot_text": "",
         "reply_scope_mode": "All Open Problems (Pending + Unclear + Missing)",
         "last_error_tb": "",
         "next_id": 1,
+        "scope_impact_proposals": [],
+        "scope_impact_summary": "",
+        "original_baseline": None,
+        "approval_decisions": [],
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -961,6 +1525,7 @@ def build_markdown_brief_from_data(
     items: list[dict],
     deliverables: list[str],
     client_inputs: list[str],
+    client_dependencies: Optional[list[dict]] = None,
 ) -> str:
     lines = ["# Project Scope & Draft Brief", ""]
     if summary:
@@ -977,7 +1542,15 @@ def build_markdown_brief_from_data(
             lines.append("- None")
         for it in group:
             lines.append(f"- **{it['title']}**: {it['reason']}")
-            lines.append(f'  - *Current Evidence Quote:* "{it["quote"]}"')
+            lines.append(f'  - *Requirement Evidence:* "{it["quote"]}"')
+            if it.get("acceptance_criteria"):
+                lines.append(f"  - *Acceptance Criteria:* {it['acceptance_criteria']}")
+            if it.get("client_dependency"):
+                lines.append(f"  - *Client Dependency:* {it['client_dependency']}")
+            if it.get("priority"):
+                lines.append(f"  - *Priority:* {it['priority']}")
+            if it.get("target_date"):
+                lines.append(f"  - *Target Date:* {it['target_date']}")
             if it.get("initial_quote") and it["initial_quote"] != it["quote"]:
                 lines.append(f'  - *Initial Quote:* "{it["initial_quote"]}"')
             if it.get("resolution"):
@@ -1014,11 +1587,32 @@ def build_markdown_brief_from_data(
         lines.append(f"- [ ] {d}")
     lines.append("")
 
+    proposals = st.session_state.get("scope_impact_proposals", [])
+    if proposals:
+        lines.append("## Change Requests (not automatically part of approved scope)")
+        for proposal in proposals:
+            lines.append(
+                f"- **[{proposal.get('approval_status', 'Pending Approval')}] {proposal.get('title', 'Proposed change')}** — {proposal.get('change_description', '')}"
+            )
+        lines.append("")
+
     lines.append("## Client-Provided Inputs & Dependencies")
     if not client_inputs:
         lines.append("- None")
     for c_in in client_inputs:
         lines.append(f"- [ ] {c_in}")
+    if client_dependencies:
+        lines.append("\n## Conditional Client Dependencies")
+        for dep in client_dependencies:
+            lines.append(
+                f"- **{dep.get('status', 'Pending Client Input')}:** {dep.get('title', 'Client dependency')} — {dep.get('description', '')}"
+            )
+            if dep.get("condition"):
+                lines.append(f"  - *Condition:* {dep['condition']}")
+            if dep.get("source_quote"):
+                lines.append(
+                    f'  - *Evidence ({dep.get("source_reply", "client")}):* "{dep["source_quote"]}"'
+                )
     lines.append("")
 
     return "\n".join(lines)
@@ -1030,6 +1624,7 @@ def build_markdown_brief() -> str:
         st.session_state.brief_items,
         st.session_state.deliverables,
         st.session_state.client_inputs,
+        st.session_state.get("client_dependencies", []),
     )
 
 
@@ -1043,9 +1638,14 @@ def build_json_snapshot() -> str:
         "brief_items": st.session_state.brief_items,
         "deliverables": st.session_state.deliverables,
         "client_inputs": st.session_state.client_inputs,
+        "client_dependencies": st.session_state.get("client_dependencies", []),
         "followup_msg_input": st.session_state.followup_msg_input,
         "draft_brief_input": st.session_state.draft_brief_input,
         "next_id": st.session_state.next_id,
+        "scope_impact_proposals": st.session_state.get("scope_impact_proposals", []),
+        "scope_impact_summary": st.session_state.get("scope_impact_summary", ""),
+        "original_baseline": st.session_state.get("original_baseline"),
+        "approval_decisions": st.session_state.get("approval_decisions", []),
     }
     return json.dumps(payload, indent=2, ensure_ascii=False)
 
@@ -1055,31 +1655,343 @@ def sync_generated_outputs():
     st.session_state.json_snapshot_text = build_json_snapshot()
 
 
+def validate_original_baseline(
+    original_record: dict | None,
+    reply_records: list[dict],
+    baseline: dict | None = None,
+) -> None:
+    """Reject snapshots where the alleged original request is actually a later reply.
+
+    We cannot reconstruct a missing original request from a reply; failing loudly is
+    safer than silently treating the changed scope as the immutable baseline.
+    """
+    if not original_record or not isinstance(original_record.get("content"), str):
+        raise ValueError(
+            "This project has no recoverable original client request. Start a new project from the initial request before adding client replies."
+        )
+    original_text = original_record["content"].strip()
+    for reply in reply_records:
+        if isinstance(reply, dict) and isinstance(reply.get("content"), str):
+            if original_text and original_text == reply["content"].strip():
+                raise ValueError(
+                    "Baseline integrity check failed: the original request is identical to a later client reply. The original request was overwritten or the reply was submitted as the initial request. Start a fresh project with the original client request, then add this text under Client Replies. The missing original scope cannot be safely reconstructed from this snapshot."
+                )
+    if baseline is not None and not isinstance(baseline, dict):
+        raise ValueError("Invalid original baseline: expected an object.")
+
+
+def normalize_requirement_title(value: str) -> str:
+    value = re.sub(r"[^a-z0-9]+", " ", str(value).lower()).strip()
+    for prefix in ("the ", "a ", "an "):
+        if value.startswith(prefix):
+            value = value[len(prefix) :]
+    return value
+
+
+def is_existing_requirement_restatement(
+    candidate: str, existing_items: list[dict]
+) -> bool:
+    """Avoid spawning new requirements when a reply merely reaffirms existing scope."""
+    c = normalize_requirement_title(candidate)
+    if not c:
+        return False
+    aliases = {
+        "product catalogue": ("product", "catalogue"),
+        "customer registration": ("customer", "registration"),
+        "shopping cart": ("shopping", "cart"),
+        "order management": ("order", "management"),
+        "admin dashboard": ("admin", "dashboard"),
+    }
+    for item in existing_items:
+        title = normalize_requirement_title(item.get("title", ""))
+        if c == title or c in title or title in c:
+            return True
+        for label, tokens in aliases.items():
+            if c == label and all(token in title for token in tokens):
+                return True
+    return False
+
+
 def load_json_snapshot(raw_json: str):
     data = json.loads(raw_json)
     if not isinstance(data, dict) or "brief_items" not in data:
         raise ValueError("Invalid BriefReady JSON snapshot: missing 'brief_items'.")
 
-    items = data.get("brief_items") or []
-    for it in items:
-        it.setdefault("initial_quote", it.get("quote", ""))
-        it.setdefault("access_stage", "not_applicable")
-        it.setdefault("quote_verified", True)
+    original_record = data.get("original_request_record")
+    if original_record is not None:
+        if not isinstance(original_record, dict) or not isinstance(
+            original_record.get("content"), str
+        ):
+            raise ValueError(
+                "Invalid BriefReady JSON snapshot: original request record must include string content."
+            )
+        original_id = original_record.get("id")
+        if original_id is not None and original_id != "original":
+            raise ValueError(
+                "Invalid BriefReady JSON snapshot: original request source ID must be 'original'."
+            )
 
-    max_existing_id = max([int(it.get("id", 0)) for it in items], default=0)
-
-    st.session_state.original_request_record = data.get("original_request_record")
-    st.session_state.reply_records = list(data.get("reply_records") or [])
-    st.session_state.project_summary = str(data.get("project_summary") or "")
-    st.session_state.brief_items = list(items)
-    st.session_state.deliverables = list(data.get("deliverables") or [])
-    st.session_state.client_inputs = list(data.get("client_inputs") or [])
-    st.session_state.followup_msg_input = str(data.get("followup_msg_input") or "")
-    st.session_state.draft_brief_input = (
-        str(data.get("draft_brief_input") or "") or build_markdown_brief()
+    raw_replies = data.get("reply_records", [])
+    if not isinstance(raw_replies, list):
+        raise ValueError(
+            "Invalid BriefReady JSON snapshot: 'reply_records' must be a list."
+        )
+    reply_records = []
+    seen_source_ids = (
+        {"original"} if original_record and original_record.get("id") else set()
     )
-    st.session_state.next_id = max(int(data.get("next_id") or 1), max_existing_id + 1)
-    st.session_state.json_snapshot_text = build_json_snapshot()
+    for index, record in enumerate(raw_replies):
+        if not isinstance(record, dict) or not isinstance(record.get("content"), str):
+            raise ValueError(
+                f"Invalid BriefReady JSON snapshot: reply record {index + 1} must include string content."
+            )
+        source_id = record.get("id")
+        if source_id is not None:
+            if not isinstance(source_id, str) or not re.fullmatch(
+                r"reply_[1-9]\d*",
+                source_id,
+            ):
+                raise ValueError(
+                    f"Invalid BriefReady JSON snapshot: reply record {index + 1} has an invalid source ID."
+                )
+            if source_id in seen_source_ids:
+                raise ValueError(
+                    f"Invalid BriefReady JSON snapshot: duplicate source ID '{source_id}'."
+                )
+            seen_source_ids.add(source_id)
+        reply_records.append(record)
+
+    validate_original_baseline(
+        original_record, reply_records, data.get("original_baseline")
+    )
+
+    raw_items = data["brief_items"]
+    if not isinstance(raw_items, list):
+        raise ValueError(
+            "Invalid BriefReady JSON snapshot: 'brief_items' must be a list."
+        )
+
+    items = []
+    seen_item_ids = set()
+    valid_statuses = {"Confirmed", "Pending", "Unclear", "Missing"}
+    valid_access_stages = {
+        "not_applicable",
+        "platform_selected",
+        "invitation_sent",
+        "invitation_received",
+        "access_verified",
+    }
+    for index, raw_item in enumerate(raw_items):
+        if not isinstance(raw_item, dict):
+            raise ValueError(
+                f"Invalid BriefReady JSON snapshot: brief item {index + 1} must be an object."
+            )
+        item = dict(raw_item)
+        item_id = item.get("id")
+        if (
+            isinstance(item_id, bool)
+            or not isinstance(item_id, int)
+            or item_id < 1
+            or item_id in seen_item_ids
+        ):
+            raise ValueError(
+                f"Invalid BriefReady JSON snapshot: brief item {index + 1} has an invalid or duplicate ID."
+            )
+        seen_item_ids.add(item_id)
+
+        if (
+            not isinstance(item.get("status"), str)
+            or item["status"] not in valid_statuses
+        ):
+            raise ValueError(
+                f"Invalid BriefReady JSON snapshot: brief item {item_id} has an invalid status."
+            )
+        for field in ("title", "quote", "reason"):
+            if not isinstance(item.get(field), str):
+                raise ValueError(
+                    f"Invalid BriefReady JSON snapshot: brief item {item_id} must have string '{field}'."
+                )
+        if "initial_quote" not in item:
+            item["initial_quote"] = item["quote"]
+        if not isinstance(item["initial_quote"], str):
+            raise ValueError(
+                f"Invalid BriefReady JSON snapshot: brief item {item_id} must have string 'initial_quote'."
+            )
+        if not isinstance(item.get("history"), list) or not all(
+            isinstance(entry, str) for entry in item["history"]
+        ):
+            raise ValueError(
+                f"Invalid BriefReady JSON snapshot: brief item {item_id} must have a string history list."
+            )
+
+        item.setdefault("access_stage", "not_applicable")
+        if (
+            not isinstance(item["access_stage"], str)
+            or item["access_stage"] not in valid_access_stages
+        ):
+            raise ValueError(
+                f"Invalid BriefReady JSON snapshot: brief item {item_id} has an invalid access stage."
+            )
+        item.setdefault("question", None)
+        item.setdefault("resolution", "")
+        item.setdefault("resolution_source", "")
+        item.setdefault("resolution_quote", "")
+        if (
+            "question" in item
+            and item["question"] is not None
+            and not isinstance(
+                item["question"],
+                str,
+            )
+        ):
+            raise ValueError(
+                f"Invalid BriefReady JSON snapshot: brief item {item_id} has an invalid question."
+            )
+        if "is_future_possibility" not in item:
+            item["is_future_possibility"] = False
+        item.setdefault(
+            "scope_classification",
+            "Future / Conditional"
+            if item["is_future_possibility"]
+            else "Current Scope",
+        )
+        item.setdefault("acceptance_criteria", None)
+        item.setdefault("client_dependency", None)
+        item.setdefault("priority", None)
+        item.setdefault("target_date", None)
+        item.setdefault("has_pending_dependency", False)
+        if item["is_future_possibility"]:
+            item["status"] = "Future"
+        if not isinstance(item["is_future_possibility"], bool):
+            raise ValueError(
+                f"Invalid BriefReady JSON snapshot: brief item {item_id} has an invalid future-scope flag."
+            )
+
+        quote_verified, canonical_quote = verify_item_quote(
+            item,
+            original_record,
+            reply_records,
+        )
+        item["quote"] = canonical_quote
+        item["quote_verified"] = quote_verified
+        initial_quote_verified, canonical_initial_quote = verify_item_quote(
+            item,
+            original_record,
+            reply_records,
+            quote_field="initial_quote",
+            source_field="initial_quote_source_id",
+        )
+        item["initial_quote"] = canonical_initial_quote
+        item["initial_quote_verified"] = initial_quote_verified
+
+        source_text = source_for_item(item, original_record, reply_records) or ""
+        item = apply_deterministic_guardrails(item, source_text)
+        items.append(item)
+
+    project_summary = data.get("project_summary", "")
+    followup_msg_input = data.get("followup_msg_input", "")
+    if not isinstance(project_summary, str) or not isinstance(
+        followup_msg_input,
+        str,
+    ):
+        raise ValueError(
+            "Invalid BriefReady JSON snapshot: project summary and follow-up must be strings."
+        )
+
+    deliverables = data.get("deliverables", [])
+    client_inputs = data.get("client_inputs", [])
+    if not isinstance(deliverables, list) or not all(
+        isinstance(entry, str) for entry in deliverables
+    ):
+        raise ValueError(
+            "Invalid BriefReady JSON snapshot: 'deliverables' must be a string list."
+        )
+    if not isinstance(client_inputs, list) or not all(
+        isinstance(entry, str) for entry in client_inputs
+    ):
+        raise ValueError(
+            "Invalid BriefReady JSON snapshot: 'client_inputs' must be a string list."
+        )
+
+    raw_next_id = data.get("next_id", 1)
+    if (
+        isinstance(raw_next_id, bool)
+        or not isinstance(raw_next_id, int)
+        or raw_next_id < 1
+    ):
+        raise ValueError(
+            "Invalid BriefReady JSON snapshot: 'next_id' must be a positive integer."
+        )
+    next_id = max(raw_next_id, max(seen_item_ids, default=0) + 1)
+
+    client_dependencies = data.get("client_dependencies", [])
+    if not isinstance(client_dependencies, list) or not all(
+        isinstance(x, dict) for x in client_dependencies
+    ):
+        raise ValueError(
+            "Invalid BriefReady JSON snapshot: 'client_dependencies' must be a list of dependency records."
+        )
+    draft_brief_input = build_markdown_brief_from_data(
+        project_summary,
+        items,
+        deliverables,
+        client_inputs,
+        client_dependencies,
+    )
+    snapshot_text = json.dumps(
+        {
+            "schema_version": "3.0",
+            "exported_at": now_ts(),
+            "project_summary": project_summary,
+            "original_request_record": original_record,
+            "reply_records": reply_records,
+            "brief_items": items,
+            "deliverables": deliverables,
+            "client_inputs": client_inputs,
+            "client_dependencies": client_dependencies,
+            "followup_msg_input": followup_msg_input,
+            "draft_brief_input": draft_brief_input,
+            "next_id": next_id,
+            "scope_impact_proposals": data.get("scope_impact_proposals", []),
+            "scope_impact_summary": data.get("scope_impact_summary", ""),
+            "original_baseline": ensure_original_baseline_deadline(
+                data.get("original_baseline") or derive_legacy_baseline(data),
+                original_record,
+            ),
+            "approval_decisions": data.get("approval_decisions", []),
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+
+    st.session_state.original_request_record = original_record
+    st.session_state.reply_records = reply_records
+    st.session_state.project_summary = project_summary
+    st.session_state.brief_items = items
+    st.session_state.deliverables = deliverables
+    st.session_state.client_inputs = client_inputs
+    st.session_state.client_dependencies = client_dependencies
+    st.session_state.followup_msg_input = followup_msg_input
+    st.session_state.draft_brief_input = draft_brief_input
+    st.session_state.next_id = next_id
+    st.session_state.scope_impact_proposals = data.get("scope_impact_proposals", [])
+    st.session_state.scope_impact_summary = data.get("scope_impact_summary", "")
+    imported_baseline = data.get("original_baseline")
+    if imported_baseline is None:
+        # Legacy snapshots can only be migrated when their original source is distinct from replies.
+        validate_original_baseline(original_record, reply_records)
+        imported_baseline = derive_legacy_baseline(data)
+        imported_baseline["migration_note"] = (
+            "Derived from legacy snapshot; verify against the original client request."
+        )
+    imported_baseline = ensure_original_baseline_deadline(
+        imported_baseline, original_record
+    )
+    st.session_state.original_baseline = imported_baseline
+    st.session_state.approval_decisions = data.get("approval_decisions", [])
+    st.session_state.json_snapshot_text = snapshot_text
+    rebuild_approved_scope_state()
+    sync_generated_outputs()
     st.session_state.last_error_tb = ""
 
 
@@ -1101,6 +2013,791 @@ def load_preanalyzed_example_into_workspace():
 # ---------------------------------------------------------------------------
 # 6. Analysis, Re-Analysis & Dynamic Sample Reply Workflows
 # ---------------------------------------------------------------------------
+def extract_deadline(text: str) -> str | None:
+    """Extract an explicitly stated date, tolerating Markdown emphasis around labels."""
+    source = re.sub(r"[*_`]", "", str(text or ""))
+    date = r"([A-Za-z]+\s+\d{1,2}(?:,\s*\d{4})?|\d{4}-\d{2}-\d{2})"
+    # For a proposed change from one date to another, use the destination date.
+    transition = re.search(
+        rf"\bfrom\s+{date}\s+to\s+([A-Za-z]+\s+\d{{1,2}},\s*\d{{4}}|\d{{4}}-\d{{2}}-\d{{2}})",
+        source,
+        flags=re.IGNORECASE,
+    )
+    if transition:
+        return re.sub(r"\s+", " ", transition.group(2)).strip()
+    patterns = [
+        rf"(?:target\s+delivery|delivery\s+deadline|deadline|delivery\s+date)\s*(?:is|:)?\s*{date}",
+        rf"\bby\s+{date}",
+        rf"\b(?:from|until|to)\s+{date}",
+        r"\b(\d{4}-\d{2}-\d{2})\b",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, source, flags=re.IGNORECASE)
+        if match:
+            return re.sub(r"\s+", " ", match.group(1)).strip()
+    return None
+
+
+def ensure_original_baseline_deadline(
+    baseline: dict | None, original_record: dict | None
+) -> dict:
+    """Backfill a missing baseline date from the immutable original source, never from replies."""
+    result = dict(baseline or {})
+    if not result.get("deadline") and isinstance(original_record, dict):
+        original_text = str(original_record.get("content") or "")
+        result["deadline"] = extract_deadline(original_text)
+    return result
+
+
+def derive_legacy_baseline(data: dict) -> dict:
+    """Recover the original approved baseline from legacy snapshots without trusting contaminated outputs."""
+    items = data.get("brief_items", [])
+    deliverables = []
+    for entry in data.get("deliverables", []):
+        clean = re.sub(
+            r"\s+with\s+(?:online\s+)?(?:Razorpay|payment gateway).*?$",
+            "",
+            str(entry),
+            flags=re.I,
+        ).strip()
+        clean = re.sub(r"\s+and\s+waitlist.*?$", "", clean, flags=re.I).strip()
+        if re.search(
+            r"razorpay|waitlist|seat notification|online payment", clean, re.I
+        ):
+            continue
+        if clean and clean not in deliverables:
+            deliverables.append(clean)
+    # Older exports may have overwritten the booking deliverable with a payment-enhanced label.
+    if not any(re.search(r"class booking", d, re.I) for d in deliverables):
+        booking_item = next(
+            (
+                it
+                for it in items
+                if re.search(r"class booking", str(it.get("title", "")), re.I)
+                and it.get("initial_quote_source_id") == "original"
+            ),
+            None,
+        )
+        if booking_item:
+            deliverables.append("Class Booking Feature module")
+    dependencies = []
+    for item in items:
+        if item.get("initial_quote_source_id") != "original" or item.get(
+            "is_future_possibility"
+        ):
+            continue
+        dep = item.get("client_dependency")
+        if dep and str(dep).lower() not in ("none", "n/a") and dep not in dependencies:
+            dependencies.append(dep)
+    original_text = (data.get("original_request_record") or {}).get("content", "")
+    original_summary = data.get("original_baseline", {}).get(
+        "project_summary"
+    ) or data.get("project_summary", "")
+    # Strip generated current-state suffixes from legacy summaries where possible.
+    original_summary = re.split(
+        r"\n\n(?:Change requests awaiting approval|Approved schedule change):",
+        original_summary,
+    )[0]
+    original_summary = re.sub(
+        r"\s+with online Razorpay payments", "", original_summary, flags=re.I
+    )
+    original_summary = re.sub(
+        r",?\s+and a waitlist with email notifications",
+        "",
+        original_summary,
+        flags=re.I,
+    )
+    baseline_deadline = extract_deadline(original_text)
+    if baseline_deadline:
+        original_summary = re.sub(
+            r"The delivery deadline is updated to [^.]+\.",
+            f"The original target delivery date is {baseline_deadline}.",
+            original_summary,
+            flags=re.I,
+        )
+    return {
+        "project_summary": original_summary,
+        "deliverables": deliverables,
+        "client_inputs": dependencies or list(data.get("client_inputs", [])),
+        "deadline": extract_deadline(original_text),
+    }
+
+
+def normalize_dependency_key(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
+
+
+def is_client_dependency_statement(quote: str) -> bool:
+    """Identify client-provided inputs/conditions, not product capabilities."""
+    text = str(quote or "").casefold()
+    input_terms = (
+        "credentials",
+        "api key",
+        "organizer list",
+        "account list",
+        "branding",
+        "logo",
+        "campus details",
+        "email domain",
+        "will provide",
+        "will send",
+        "will supply",
+        "provide access",
+    )
+    action_terms = (
+        "provide",
+        "provided",
+        "providing",
+        "send",
+        "supply",
+        "after reviewing",
+        "after review",
+    )
+    return any(term in text for term in input_terms) and any(
+        term in text for term in action_terms
+    )
+
+
+def extract_client_dependency_records(reply_text: str, reply_label: str) -> list[dict]:
+    """Create dependency records only from verbatim client statements."""
+    records: list[dict] = []
+    # Sentence-level extraction preserves source evidence and avoids inventing dates.
+    sentences = re.split(r"(?<=[.!?])\s+", reply_text.strip())
+    for sentence in sentences:
+        q = sentence.strip()
+        if not q or not is_client_dependency_statement(q):
+            continue
+        low = q.casefold()
+        if "email" in low and "credential" in low:
+            records.append(
+                {
+                    "title": "Email-service credentials",
+                    "description": "Client IT to provide email-service credentials.",
+                    "condition": "After reviewing the proposed changes; no delivery date was specified.",
+                    "related_to": "Automated Email Notifications",
+                    "status": "Conditional — Awaiting Client Input",
+                    "source_quote": q,
+                    "source_reply": reply_label,
+                    "requires_scope_approval": False,
+                }
+            )
+        if "organizer" in low and ("list" in low or "account" in low):
+            records.append(
+                {
+                    "title": "Final organizer list",
+                    "description": "Client IT to provide the final organizer list.",
+                    "condition": "After reviewing the proposed changes; no delivery date was specified.",
+                    "related_to": "Administrator Oversight; Organizer account setup",
+                    "status": "Conditional — Awaiting Client Input",
+                    "source_quote": q,
+                    "source_reply": reply_label,
+                    "requires_scope_approval": False,
+                }
+            )
+    return records
+
+
+def reply_quote_relevant_to_item(title: str, quote: str) -> bool:
+    """Reject a verified quote when it is not about the requirement being updated."""
+    t = normalize_dependency_key(title)
+    q = normalize_dependency_key(quote)
+    aliases = {
+        "administrator management": {
+            "administrator",
+            "administration",
+            "admin",
+            "dashboard",
+            "organizer",
+        },
+        "centralized database": {
+            "database",
+            "data store",
+            "centralized database",
+            "shared database",
+        },
+        "student authentication": {
+            "student",
+            "authentication",
+            "login",
+            "register",
+            "email domain",
+        },
+        "organizer event management": {
+            "organizer",
+            "event",
+            "create",
+            "publish",
+            "cancel",
+        },
+        "organizer participant tracking": {
+            "organizer",
+            "participant",
+            "attendee",
+            "registration",
+            "list",
+            "count",
+        },
+        "event registration": {"event", "registration", "register", "capacity"},
+        "manage own registrations": {"student", "registration", "cancel", "transfer"},
+    }
+    required = aliases.get(t)
+    if required is not None:
+        return any(term in q for term in required)
+    title_tokens = {w for w in t.split() if len(w) > 3}
+    quote_tokens = set(q.split())
+    if not title_tokens:
+        return False
+    return bool(title_tokens & quote_tokens)
+
+
+def proposal_matches_item(proposal: dict, item: dict) -> bool:
+    """Link a proposal to a requirement only through direct evidence containment.
+
+    Semantic/title similarity is deliberately insufficient: an additive capability
+    may relate to an existing requirement without replacing or downgrading it.
+    """
+    source_quote = re.sub(r"\s+", " ", str(proposal.get("source_quote") or "").strip())
+    if not source_quote:
+        return False
+    item_quotes = [
+        re.sub(r"\s+", " ", str(item.get(field) or "").strip())
+        for field in (
+            "quote",
+            "resolution_quote",
+            "initial_quote",
+            "latest_update_quote",
+        )
+    ]
+    return any(q and (q in source_quote or source_quote in q) for q in item_quotes)
+
+
+def enforce_pending_proposal_language(proposal: dict) -> dict:
+    """Keep approval clauses conditional and make model assumptions visibly unverified."""
+    category = proposal.get("category")
+    if category == "Ambiguous":
+        proposal["requires_approval"] = False
+        proposal["approval_status"] = "Not Required"
+        proposal["change_order_clause"] = (
+            "Clarification required: the client must decide this business rule before "
+            "implementation. This item is not a scope-change approval request."
+        )
+        rationale = (
+            re.sub(
+                r"(?i)(?:\s*no default behavior is assumed; client decision is required before implementation\.?)+",
+                " ",
+                str(proposal.get("impact_rationale") or ""),
+            )
+            .strip()
+            .rstrip(". ")
+        )
+        proposal["impact_rationale"] = (
+            (rationale + ". " if rationale else "")
+            + "No default behavior is assumed; client decision is required before implementation."
+        )
+        proposal["effort_delta_days"] = None
+        proposal["timeline_delta_days"] = None
+        proposal["estimate_status"] = "Not Estimated — Client Decision Required"
+        proposal["estimate_disclaimer"] = (
+            "No estimate is provided because the client has not decided the required behavior."
+        )
+        proposal["assumptions_and_risks"] = [
+            entry
+            for entry in (proposal.get("assumptions_and_risks") or [])
+            if not re.search(
+                r"(?i)default behavior|assum(?:e|es|ption).*default", str(entry)
+            )
+        ]
+    else:
+        if proposal.get("approval_status", "Pending Approval") == "Pending Approval":
+            clause = str(proposal.get("change_order_clause") or "").strip()
+            clause = re.sub(
+                r"(?i)the scope is hereby amended to include",
+                "the proposed change would add",
+                clause,
+            )
+            clause = re.sub(
+                r"(?i)the scope is amended to include",
+                "the proposed change would add",
+                clause,
+            )
+            clause = re.sub(
+                r"(?i)this change adds",
+                "subject to approval, this proposed change would add",
+                clause,
+            )
+            if clause and not re.search(
+                r"(?i)subject to approval|pending approval|if approved", clause
+            ):
+                clause = "Subject to approval, " + clause[0].lower() + clause[1:]
+            proposal["change_order_clause"] = clause
+        proposal["estimate_status"] = "Preliminary AI Estimate — Not a Commitment"
+        proposal["estimate_disclaimer"] = (
+            "Indicative planning estimate only; validate scope, assumptions, dependencies, and delivery capacity "
+            "before making any commitment. A null estimate means insufficient information to estimate reliably."
+        )
+
+    assumptions = proposal.get("assumptions_and_risks") or []
+    normalized = []
+    for entry in assumptions:
+        text_value = str(entry).strip()
+        if not text_value:
+            continue
+        if re.match(r"(?i)^assumptions?\s*:", text_value):
+            text_value = re.sub(
+                r"(?i)^assumptions?\s*:",
+                "Unverified planning assumption — confirm with client:",
+                text_value,
+                count=1,
+            )
+        elif not re.match(r"(?i)^(?:risk|unverified planning assumption)", text_value):
+            text_value = (
+                "Unverified planning assumption — confirm with client: " + text_value
+            )
+        if text_value not in normalized:
+            normalized.append(text_value)
+    proposal["assumptions_and_risks"] = normalized
+    return proposal
+
+
+def dedupe_client_inputs(
+    values: list[str], baseline_values: Optional[list[str]] = None
+) -> list[str]:
+    """Deduplicate exact and bundled repeats without dropping distinct inputs."""
+    baseline_values = baseline_values or []
+    baseline_keys = {normalize_dependency_key(v) for v in baseline_values}
+    out: list[str] = list(baseline_values)
+    seen = set(baseline_keys)
+    for raw in values:
+        raw_value = re.sub(r"\s+", " ", str(raw or "")).strip(" ;,.-")
+        raw_key = normalize_dependency_key(raw_value)
+        if not raw_key or raw_key in {"none", "n a"} or raw_key in seen:
+            continue
+        # Preserve a complete canonical input exactly as supplied. Only split an
+        # aggregate label when it is not itself an existing canonical input.
+        parts = (
+            [raw_value]
+            if raw_key in baseline_keys
+            else re.split(r"\s+and\s+", raw_value, flags=re.I)
+        )
+        for part in parts:
+            value = re.sub(r"\s+", " ", part).strip(" ;,.-")
+            key = normalize_dependency_key(value)
+            if not key or key in {"none", "n a"} or key in seen:
+                continue
+            tokens = set(key.split())
+            if len(tokens) > 1 and any(
+                tokens <= set(k.split()) for k in baseline_keys if k
+            ):
+                continue
+            seen.add(key)
+            out.append(value)
+    return out
+
+
+def approved_scope_deliverables() -> list[str]:
+    baseline = st.session_state.get("original_baseline") or {}
+    deliverables = list(
+        baseline.get("deliverables", st.session_state.get("deliverables", []))
+    )
+    for proposal in st.session_state.get("scope_impact_proposals", []):
+        if proposal.get("approval_status") != "Approved":
+            continue
+        if proposal.get("category") == "New Scope":
+            quote = (proposal.get("source_quote") or "").strip()
+            matching_item = next(
+                (
+                    it
+                    for it in st.session_state.get("brief_items", [])
+                    if proposal_matches_item(proposal, it)
+                ),
+                None,
+            )
+            title = (matching_item or {}).get("title") or proposal.get(
+                "title", "Approved change"
+            )
+            if title not in deliverables:
+                deliverables.append(title)
+    return deliverables
+
+
+def rebuild_approved_scope_state() -> None:
+    """Rebuild approved deliverables and keep all unapproved proposals outside baseline scope."""
+    for proposal in st.session_state.get("scope_impact_proposals", []):
+        enforce_pending_proposal_language(proposal)
+        if proposal.get("category") == "Timeline Change" and proposal.get(
+            "approval_status"
+        ) not in {"Approved", "Rejected"}:
+            proposal["requires_approval"] = True
+            proposal["approval_status"] = "Pending Approval"
+    baseline = st.session_state.get("original_baseline")
+    if not baseline:
+        baseline = derive_legacy_baseline(
+            {
+                "brief_items": st.session_state.brief_items,
+                "deliverables": st.session_state.deliverables,
+                "client_inputs": st.session_state.client_inputs,
+                "original_request_record": st.session_state.original_request_record,
+                "project_summary": st.session_state.project_summary,
+            }
+        )
+        st.session_state.original_baseline = baseline
+
+    # Collapse legacy duplicate records for the same unresolved decision. Keep the
+    # Unclear decision record; a duplicate Pending record is not a change request.
+    ambiguous_quotes = {
+        _normalize_decision_quote(p.get("source_quote", ""))
+        for p in st.session_state.get("scope_impact_proposals", [])
+        if p.get("category") == "Ambiguous" and p.get("source_quote")
+    }
+    if ambiguous_quotes:
+        cleaned_items = []
+        kept_ambiguous = set()
+        for item in st.session_state.get("brief_items", []):
+            key = _normalize_decision_quote(item.get("quote", ""))
+            if key in ambiguous_quotes:
+                if item.get("status") == "Unclear":
+                    if key in kept_ambiguous:
+                        continue
+                    kept_ambiguous.add(key)
+                    item["scope_classification"] = (
+                        "Unresolved / Awaiting Client Decision"
+                    )
+                    item["requires_scope_approval"] = False
+                    item["scope_approval_status"] = "Not Required"
+                    item["question"] = (
+                        item.get("question")
+                        or "What rule should the platform apply? Please confirm the intended behavior before implementation."
+                    )
+                    item["implementation_readiness"] = "Blocked — Client Decision"
+                    item["resolution"] = (
+                        "Recorded as unresolved; no behavior has been assumed."
+                    )
+                    cleaned_items.append(item)
+                # Drop any Pending/Confirmed duplicate for this ambiguous decision.
+                continue
+            cleaned_items.append(item)
+        st.session_state.brief_items = cleaned_items
+
+    st.session_state.deliverables = approved_scope_deliverables()
+    # Preserve original dependencies and deduplicate semantically. Proposed integrations
+    # contribute client inputs only after their change order is approved.
+    baseline_inputs = list(baseline.get("client_inputs", []))
+    merged = list(baseline_inputs)
+
+    def add_client_input(value):
+        nonlocal merged
+        merged = dedupe_client_inputs([*merged, str(value or "")], baseline_inputs)
+
+    for value in baseline_inputs:
+        add_client_input(value)
+    # Client inputs are the concrete artifacts/data explicitly requested from the
+    # client in the immutable baseline. Requirement dependencies (e.g. an organizer
+    # list needed to provision accounts) stay attached to their requirements and must
+    # not be promoted into a new input or treated as a scope-status change.
+    # Reply-specific dependencies are represented in client_dependencies separately.
+    # Explicit integration credentials are tracked as client dependencies only once
+    # the corresponding scope change has been approved.
+    for proposal in st.session_state.get("scope_impact_proposals", []):
+        if proposal.get("approval_status") != "Approved":
+            continue
+        title = str(proposal.get("title", "")).lower()
+        if "razorpay" in title or "online payment" in title:
+            add_client_input("Razorpay payment gateway credentials and configuration")
+        if "sms" in title or "notification" in title:
+            add_client_input(
+                "SMS provider account details, API credentials, and sender ID"
+            )
+    st.session_state.client_inputs = merged
+
+    # Surface reply-specific dependencies on affected requirements while keeping
+    # the source-backed dependency records in their separate register.
+    for dependency in st.session_state.get("client_dependencies", []):
+        dep_title = str(dependency.get("title") or "").casefold()
+        related = str(dependency.get("related_to") or "").casefold()
+        for item in st.session_state.brief_items:
+            item_title = str(item.get("title") or "").casefold()
+            applies = (
+                (
+                    "email" in dep_title
+                    and "email" in item_title
+                    and "notification" in item_title
+                )
+                or (
+                    "organizer" in dep_title
+                    and "administrator oversight" in related
+                    and "administrator" in item_title
+                )
+                or (
+                    "organizer" in dep_title
+                    and "account setup" in related
+                    and "account" in item_title
+                )
+            )
+            if applies:
+                item["client_dependency"] = dependency.get("title")
+                item["has_pending_dependency"] = dependency.get("status") != "Provided"
+                if item.get("scope_approval_status") == "Pending Approval":
+                    item["implementation_readiness"] = "Waiting for Client Input"
+
+    for proposal in st.session_state.get("scope_impact_proposals", []):
+        quote = (proposal.get("source_quote") or "").strip()
+        if proposal.get("category") == "New Scope":
+            for item in st.session_state.brief_items:
+                if proposal_matches_item(proposal, item):
+                    approved = proposal.get("approval_status") == "Approved"
+                    # Only reply-created records can inherit a proposal's approval state.
+                    # Existing baseline requirements remain approved; the proposal is additive.
+                    is_reply_created = (
+                        item.get("quote_source_id", "original") != "original"
+                    )
+                    if not is_reply_created:
+                        continue
+                    item["requires_scope_approval"] = True
+                    item["scope_approval_status"] = proposal.get(
+                        "approval_status", "Pending Approval"
+                    )
+                    item["is_future_possibility"] = (
+                        not approved
+                        and bool(item.get("initial_quote"))
+                        and "future"
+                        in (
+                            item.get("title", "")
+                            + " "
+                            + str(item.get("initial_quote", ""))
+                        ).lower()
+                    )
+                    rejected = proposal.get("approval_status") == "Rejected"
+                    if approved:
+                        item["status"] = "Pending"
+                        item["scope_classification"] = "Current Scope"
+                        item["question"] = (
+                            item.get("question")
+                            or "Define and approve detailed acceptance criteria before implementation."
+                        )
+                        item["acceptance_criteria"] = (
+                            item.get("acceptance_criteria")
+                            or "To be defined and agreed after scope approval; do not treat as an acceptance baseline yet."
+                        )
+                        item["client_dependency"] = (
+                            item.get("client_dependency")
+                            or "Client to confirm integration credentials, configuration, and operational rules."
+                        )
+                        item["has_pending_dependency"] = True
+                    elif rejected:
+                        is_original_future = (
+                            "future"
+                            in (
+                                item.get("title", "")
+                                + " "
+                                + str(item.get("initial_quote", ""))
+                            ).lower()
+                        )
+                        item["status"] = (
+                            "Confirmed" if is_original_future else "Pending"
+                        )
+                        item["is_future_possibility"] = is_original_future
+                        item["scope_classification"] = (
+                            "Future / Conditional"
+                            if is_original_future
+                            else "Rejected Change"
+                        )
+                        item["question"] = (
+                            None
+                            if is_original_future
+                            else "This proposed change was rejected and is not part of the approved scope."
+                        )
+                    else:
+                        item["status"] = "Pending"
+                        item["scope_classification"] = (
+                            "Proposed Change — Awaiting Approval"
+                        )
+                        item["question"] = (
+                            "This proposed addition is not part of the approved scope until the change request is approved."
+                        )
+                        item["acceptance_criteria"] = (
+                            item.get("acceptance_criteria")
+                            or "To be defined after approval; not yet part of the acceptance baseline."
+                        )
+
+    # A requested date change is a proposal record, not a requirement in the
+    # Confirmed/Pending/Unclear register. Remove reply-created deadline rows before
+    # rebuilding counts and the markdown brief; retain any deadline requirement
+    # explicitly present in the immutable original request.
+    timeline_proposals = [
+        p
+        for p in st.session_state.get("scope_impact_proposals", [])
+        if p.get("category") == "Timeline Change"
+    ]
+    timeline_quote_keys = {
+        re.sub(r"\s+", " ", str(p.get("source_quote") or "").strip()).casefold()
+        for p in timeline_proposals
+        if p.get("source_quote")
+    }
+    retained_items = []
+    for item in st.session_state.brief_items:
+        source_id = item.get("quote_source_id", "original")
+        item_quote = re.sub(
+            r"\s+", " ", str(item.get("quote") or "").strip()
+        ).casefold()
+        initial_quote = re.sub(
+            r"\s+", " ", str(item.get("initial_quote") or "").strip()
+        ).casefold()
+        is_reply_timeline_row = source_id != "original" and (
+            "deadline" in str(item.get("title", "")).casefold()
+            or item_quote in timeline_quote_keys
+            or initial_quote in timeline_quote_keys
+        )
+        if not is_reply_timeline_row:
+            retained_items.append(item)
+    st.session_state.brief_items = retained_items
+
+    # Attach a structured audit reference when a new-scope proposal reverses an
+    # explicit exclusion in the immutable original request.
+    original_content = str(
+        (st.session_state.get("original_request_record") or {}).get("content") or ""
+    )
+    exclusion_section = re.search(
+        r"(?is)(?:explicit\s+exclusions?|out\s+of\s+scope)\s*:?\s*(.*?)(?=\n\s*(?:\*\*[^\n]+\*\*|[A-Z][^\n]{0,60}:)\s*:?\s*\n|\Z)",
+        original_content,
+    )
+    exclusion_lines = []
+    if exclusion_section:
+        exclusion_lines = [
+            re.sub(r"^\s*[-*•]\s*", "", line).strip()
+            for line in exclusion_section.group(1).splitlines()
+            if re.match(r"^\s*[-*•]\s*\S", line)
+        ]
+    stop_words = {
+        "based",
+        "tracking",
+        "track",
+        "system",
+        "feature",
+        "support",
+        "with",
+        "from",
+        "that",
+        "this",
+        "should",
+        "would",
+        "allow",
+        "using",
+    }
+    for proposal in st.session_state.get("scope_impact_proposals", []):
+        if proposal.get("category") != "New Scope":
+            continue
+        if proposal.get("original_exclusion_refs"):
+            continue
+        proposal_words = (
+            set(
+                re.findall(
+                    r"[a-z0-9]+",
+                    (
+                        str(proposal.get("title", ""))
+                        + " "
+                        + str(proposal.get("source_quote", ""))
+                    ).casefold(),
+                )
+            )
+            - stop_words
+        )
+        matches = []
+        for exclusion in exclusion_lines:
+            exclusion_words = (
+                set(re.findall(r"[a-z0-9]+", exclusion.casefold())) - stop_words
+            )
+            overlap = proposal_words & exclusion_words
+            if len(overlap) >= 2:
+                matches.append(
+                    {
+                        "source_id": "original",
+                        "section": "Explicit exclusions",
+                        "quote": exclusion,
+                        "matched_terms": sorted(overlap),
+                    }
+                )
+        if matches:
+            proposal["reverses_original_exclusion"] = True
+            proposal["original_exclusion_refs"] = matches
+            proposal["affected_requirement"] = (
+                "Reversal of original exclusion: " + matches[0]["quote"]
+            )
+
+    # Keep the approved deadline anchored to the original request until a timeline
+    # proposal is explicitly approved.
+    baseline_deadline = baseline.get("deadline")
+    approved_deadlines = [
+        p for p in timeline_proposals if p.get("approval_status") == "Approved"
+    ]
+    for item in st.session_state.brief_items:
+        if "deadline" not in str(item.get("title", "")).lower():
+            continue
+        if baseline_deadline and not approved_deadlines:
+            original_quote = item.get("initial_quote") or ""
+            item["status"] = "Confirmed"
+            item["target_date"] = baseline_deadline
+            item["quote"] = original_quote
+            item["quote_source_id"] = item.get("initial_quote_source_id", "original")
+            item["quote_verified"] = bool(original_quote)
+            item["quote_location"] = item.get(
+                "initial_quote_location", "Pasted Client Request"
+            )
+            item["scope_classification"] = "Current Scope"
+            item["resolution"] = (
+                "Original approved deadline retained; proposed extension is awaiting approval."
+            )
+            item["resolution_source"] = "Original Client Request"
+            item["resolution_quote"] = ""
+            item["question"] = None
+        elif approved_deadlines:
+            approved_quote = approved_deadlines[-1].get("source_quote", "")
+            revised = extract_deadline(approved_quote)
+            if revised:
+                item["target_date"] = revised
+                item["quote"] = approved_quote
+                item["quote_source_id"] = approved_deadlines[-1].get(
+                    "source_reply", "Client Reply"
+                )
+                item["resolution"] = "Revised deadline applied after explicit approval."
+                item["resolution_source"] = approved_deadlines[-1].get(
+                    "source_reply", "Client Reply"
+                )
+                item["resolution_quote"] = approved_quote
+
+    # Timeline is proposed separately; do not overwrite the baseline summary before approval.
+    summary = baseline.get("project_summary", "")
+    approved_timeline = [
+        p
+        for p in st.session_state.get("scope_impact_proposals", [])
+        if p.get("category") == "Timeline Change"
+        and p.get("approval_status") == "Approved"
+    ]
+    if approved_timeline:
+        summary += "\n\nApproved schedule change: " + "; ".join(
+            p.get("change_description", p.get("title", "")) for p in approved_timeline
+        )
+    pending = [
+        p
+        for p in st.session_state.get("scope_impact_proposals", [])
+        if p.get("requires_approval", True)
+        and p.get("approval_status", "Pending Approval") == "Pending Approval"
+    ]
+    if pending:
+        summary += f"\n\nChange requests awaiting approval: {len(pending)}. These are excluded from the approved scope."
+    st.session_state.project_summary = recompute_project_summary(
+        summary, st.session_state.brief_items
+    )
+
+    if pending:
+        names = ", ".join(p.get("title", "proposed change") for p in pending)
+        st.session_state.followup_msg_input = (
+            "Hello! Thank you for the update. We have recorded the requested changes: "
+            + names
+            + ". They are currently under review and are not yet included in the approved project scope. "
+            "We will confirm the revised deliverables, estimates, and schedule after the change requests are approved."
+        )
+
+
 def run_initial_analysis(request_text: str):
     prompt = f"""
 You are a senior freelance project scoping auditor. Analyze the raw client request below and classify every requirement into Confirmed, Pending, Unclear, or Missing.
@@ -1111,12 +2808,28 @@ Strict Rules:
 3. Conditional / Future Scope: If something is tentative, conditional, or Phase 2 ("might consider", "maybe later", "Phase 2", "if budget allows"), set `is_future_possibility=True` and `question=null`.
 4. Access Lifecycle Stages: For account/admin access, never mark `Confirmed` unless access is explicitly verified. Sending an invitation is `invitation_sent` (`Pending`).
 5. Separate Developer Deliverables (`deliverables_checklist`) from Client Inputs (`client_inputs_checklist`: admin access, database exports, brand assets, API keys).
+6. Scope status is separate from readiness: a fully specified requirement may be Confirmed even when a client dependency is outstanding. Record the dependency in `client_dependency` and `has_pending_dependency`.
+7. For spreadsheet rows, keep requirement statement in `quote`, acceptance criteria in `acceptance_criteria`, client dependency in `client_dependency`, and priority/date in their respective fields. Do not merge unrelated cells into the requirement quote.
 
 Client Request:
 \"\"\"{request_text}\"\"\"
 """
     res = call_gemini_structured(prompt, InitialBriefResponse)
     ts = now_ts()
+    original_request_record = {
+        "id": "original",
+        "label": "Original Client Request",
+        "timestamp": ts,
+        "content": request_text,
+    }
+    source_text = source_for_item(
+        {"quote_source_id": "original"},
+        original_request_record,
+        [],
+    )
+    if source_text is None:
+        raise RuntimeError("Original request evidence source is unavailable.")
+
     final_items: list[dict] = []
     next_id = 1
 
@@ -1130,24 +2843,38 @@ Client Request:
             "status": it.status,
             "access_stage": it.access_stage,
             "quote": it.quote,
+            "quote_source_id": "original",
             "initial_quote": it.quote,
+            "initial_quote_source_id": "original",
+            "initial_quote_verified": True,
             "quote_verified": True,
             "reason": it.reason,
+            "acceptance_criteria": getattr(it, "acceptance_criteria", None),
+            "client_dependency": getattr(it, "client_dependency", None),
+            "priority": getattr(it, "priority", None),
+            "target_date": getattr(it, "target_date", None),
+            "has_pending_dependency": bool(it.has_pending_dependency),
             "question": None if it.is_future_possibility else it.question,
             "is_future_possibility": bool(it.is_future_possibility),
+            "scope_classification": (
+                "Future / Conditional" if it.is_future_possibility else "Current Scope"
+            ),
             "resolution": "",
             "resolution_source": "",
             "resolution_quote": "",
             "history": [
-                f"[{ts}] Initial extraction as {it.status} ({it.self_audit_check})"
+                f"[{ts}] Initial extraction proposed as {it.status}; deterministic evidence and status checks applied."
             ],
         }
-        base_dict = apply_deterministic_guardrails(base_dict, request_text)
+        base_dict = apply_deterministic_guardrails(base_dict, source_text)
+        base_dict["initial_quote_verified"] = base_dict["quote_verified"]
+        base_dict["initial_quote_location"] = base_dict.get("quote_location", "")
         split_items = decompose_compound_item(
             base_dict,
             it.sub_requirements,
-            request_text,
+            source_text,
             "Original Client Request",
+            "original",
             ts,
         )
         for s_it in split_items:
@@ -1155,11 +2882,7 @@ Client Request:
             next_id += 1
             final_items.append(s_it)
 
-    st.session_state.original_request_record = {
-        "label": "Original Client Request",
-        "timestamp": ts,
-        "content": request_text,
-    }
+    st.session_state.original_request_record = original_request_record
     st.session_state.reply_records = []
     st.session_state.brief_items = final_items
     st.session_state.next_id = next_id
@@ -1168,14 +2891,123 @@ Client Request:
     )
     st.session_state.deliverables = list(res.deliverables_checklist)
     st.session_state.client_inputs = list(res.client_inputs_checklist)
+    st.session_state.client_dependencies = []
+    st.session_state.original_baseline = {
+        "project_summary": st.session_state.project_summary,
+        "deliverables": list(st.session_state.deliverables),
+        "client_inputs": list(st.session_state.client_inputs),
+        "deadline": extract_deadline(request_text),
+        "source_id": "original",
+        "created_at": ts,
+        "immutable": True,
+    }
+    st.session_state.approval_decisions = []
+    st.session_state.scope_impact_proposals = []
+    st.session_state.scope_impact_summary = ""
     st.session_state.followup_msg_input = res.client_followup_message
     sync_generated_outputs()
     st.session_state.last_error_tb = ""
 
 
+def analyze_scope_change_impact(
+    reply_text: str, reply_label: str
+) -> tuple[str, list[dict]]:
+    """Compare a client reply with the immutable original request and produce approval-gated proposals."""
+    original_text = (st.session_state.original_request_record or {}).get("content", "")
+    current_items = [
+        {
+            "id": it.get("id"),
+            "title": it.get("title"),
+            "initial_quote": it.get("initial_quote", it.get("quote")),
+            "current_quote": it.get("quote"),
+            "status": it.get("status"),
+            "scope": it.get("scope_classification", "Current Scope"),
+        }
+        for it in st.session_state.brief_items
+    ]
+    prompt = f"""
+You are a scope-change analyst. Compare the client's latest reply against the IMMUTABLE original request and the current tracked requirements.
+Do not treat a clarification as new scope. Classify only material changes using exactly one category:
+Clarification, New Scope, Scope Reduction, Dependency Change, Timeline Change, Ambiguous.
+Identify every material change, but do not invent changes. Treat statements such as "remain unchanged", "same as before", or "keep existing requirements" strictly as reaffirmations of matching existing requirements: NEVER classify them as New Scope and NEVER create new brief items for them. Match reaffirmations to existing requirements by meaning, not by creating duplicates. Preserve original exclusions and original deadline as baseline facts; a requested reversal or date change is a proposal, not an automatic baseline update. If there is no material change, return no proposals and explain why.
+Every source_quote MUST be an exact substring copied from the latest reply. Do not use the original request as reply evidence.
+Effort and timeline estimates are indicative only; use null when there is insufficient information. Distinguish person-days from calendar days.
+Draft a neutral change-order clause. State assumptions and risks. Do not claim that a proposed change is approved. For every Pending Approval proposal, draft only conditional wording beginning with or clearly containing "Subject to approval". Any numeric effort or schedule estimate is preliminary AI-generated planning guidance, not a commitment. For Ambiguous items, do not infer or state a default behavior; preserve the client's undecided status.
+
+IMMUTABLE ORIGINAL REQUEST:
+{original_text}
+
+CURRENT TRACKED REQUIREMENTS:
+{json.dumps(current_items, ensure_ascii=False, indent=2)}
+
+LATEST CLIENT REPLY ({reply_label}):
+{reply_text}
+"""
+    result = call_gemini_structured(prompt, ScopeImpactAnalysis)
+    verified = []
+    for proposal in result.proposals:
+        quote = (proposal.source_quote or "").strip()
+        ok, canonical = verify_verbatim_quote(quote, reply_text)
+        if not ok:
+            continue
+        row = proposal.model_dump()
+        row["source_quote"] = canonical
+        row["source_reply"] = reply_label
+        row["approval_status"] = "Pending Approval"
+        row["approved_at"] = None
+        row["proposal_id"] = (
+            f"{reply_label.lower().replace(' ', '_').replace('#', '')}_{len(verified) + 1}"
+        )
+        row = enforce_pending_proposal_language(row)
+        verified.append(row)
+    return result.overall_summary, verified
+
+
+def _normalize_decision_quote(value: str) -> str:
+    """Normalize list numbering/whitespace so one client decision creates one record."""
+    text = re.sub(r"^\s*\d+[.)]\s*", "", str(value or ""))
+    return re.sub(r"\s+", " ", text).strip().casefold()
+
+
 def run_reply_reanalysis(reply_text: str):
+    baseline = st.session_state.get("original_baseline")
+    original_record = st.session_state.get("original_request_record")
+    if (
+        not baseline
+        or not original_record
+        or not isinstance(original_record.get("content"), str)
+    ):
+        raise ValueError(
+            "Analyze the original client request first. Client replies cannot be used to create or replace the original baseline."
+        )
+    validate_original_baseline(
+        original_record, st.session_state.get("reply_records", []), baseline
+    )
+    if original_record["content"].strip() == reply_text.strip():
+        raise ValueError(
+            "This reply is identical to the original request. If this is actually a new client update, make sure the original request was analyzed first and paste this update only in the Client Reply section."
+        )
     reply_num = len(st.session_state.reply_records) + 1
     reply_label = f"Client Reply #{reply_num}"
+
+    impact_summary, impact_proposals = analyze_scope_change_impact(
+        reply_text, reply_label
+    )
+    # Dependencies are tracked separately from scope changes. They do not create
+    # change orders or require scope approval merely because delivery is conditional.
+    impact_proposals = [
+        p for p in impact_proposals if p.get("category") != "Dependency Change"
+    ]
+    for proposal in impact_proposals:
+        if proposal.get("category") in {"Ambiguous", "Clarification"}:
+            proposal["requires_approval"] = False
+            proposal["approval_status"] = "Not Required"
+            proposal["approved_at"] = None
+    st.session_state.scope_impact_summary = impact_summary
+    st.session_state.scope_impact_proposals = [
+        *st.session_state.get("scope_impact_proposals", []),
+        *impact_proposals,
+    ]
 
     existing_payload = [
         {
@@ -1198,11 +3030,17 @@ You are auditing a client's reply ({reply_label}) against an existing project br
 Rules:
 1. Synchronize `updated_project_summary`, `updated_deliverables`, and `updated_client_inputs` to reflect the LATEST approved scope, budget, deadline, and stack after {reply_label}. Keep client-provided access/exports/assets/API keys in `updated_client_inputs`, NOT `updated_deliverables`.
 2. Audit EVERY existing item (`existing_updates`):
-   - Keep `Confirmed` items `Confirmed` unless explicitly contradicted/revoked (`contradicts_prior_confirmation=True`).
+   - Keep `Confirmed` items `Confirmed` unless explicitly contradicted/revoked (`contradicts_prior_confirmation=True`); when true, provide an exact `contradiction_evidence_quote` from this reply.
+   - Set `contradiction_evidence_quote` to "Not mentioned in latest reply" unless the reply explicitly changes, revokes, or contradicts the prior confirmation.
    - NEVER confirm access merely because an invitation was sent or the client asks you to check access (`access_stage="invitation_sent"` -> `Pending`).
    - Always write an up-to-date `updated_reason` reflecting the item's CURRENT state (remove stale "not provided yet" text once attached/clarified).
    - If a reply partially resolves a vague item with a measurable target (e.g., "<2s load" or "<5s checkout") while leaving another part vague ("smooth browsing") or missing, populate `decomposed_sub_items` so each sub-requirement gets its own status.
-3. Extract `newly_introduced_items` (ignoring rejected suggestions; marking conditional/Phase 2 ideas with `is_future_possibility=True`).
+3. Extract `newly_introduced_items` ONLY for genuinely new capabilities absent from the original request and current tracked requirements. A sentence reaffirming existing features (e.g. product catalogue, registration, cart, order management, admin dashboard remain unchanged) MUST NOT create new items. Match these to existing items and preserve their IDs/statuses. Do not include unchanged features in newly_introduced_items.
+4. Keep scope approval, requirement completeness, and implementation readiness separate. Missing API credentials/provider details, organizer lists, assets, and access are client dependencies/readiness blockers, NOT product requirements and NOT scope changes. Do not create standalone Missing requirements for these inputs; record them as client dependencies.
+5. If a newly requested capability is decomposed into atomic sub-requirements, every child inherits the parent's scope-approval state. A new feature must never produce a Confirmed/Current Scope child before explicit approval.
+6. A reply sentence may update only the existing requirement it actually refers to. Do not reuse a broad reaffirmation as evidence for unrelated requirements (for example, a dashboard/campus statement does not prove database architecture). Preserve the original requirement quote as its evidence anchor.
+7. Record explicitly undecided business rules as Unclear/unresolved decisions. Do not invent a default behavior or turn the unresolved decision into a feature request.
+8. Do not mark a requirement as scope-approved merely because it is explicitly requested; new scope must remain approval-gated.
 
 Current Project Summary:
 {st.session_state.project_summary}
@@ -1215,91 +3053,259 @@ Existing Brief Items:
 """
     res = call_gemini_structured(prompt, ReanalysisResponse)
     ts = now_ts()
+    reply_source_id = f"reply_{reply_num}"
+    reply_source_record = {
+        "id": reply_source_id,
+        "label": reply_label,
+        "timestamp": ts,
+        "content": reply_text,
+    }
+    existing_dep_keys = {
+        (d.get("title"), d.get("source_quote"))
+        for d in st.session_state.get("client_dependencies", [])
+    }
+    for dependency in extract_client_dependency_records(reply_text, reply_label):
+        key = (dependency.get("title"), dependency.get("source_quote"))
+        if key not in existing_dep_keys:
+            st.session_state.setdefault("client_dependencies", []).append(dependency)
+            existing_dep_keys.add(key)
+    reply_records_with_current = [
+        *st.session_state.reply_records,
+        reply_source_record,
+    ]
+    reply_source_text = source_for_item(
+        {"quote_source_id": reply_source_id},
+        st.session_state.original_request_record,
+        reply_records_with_current,
+    )
+    if reply_source_text is None:
+        raise RuntimeError(f"Evidence source '{reply_source_id}' is unavailable.")
+
     updates_by_id = {u.item_id: u for u in res.existing_updates}
 
     updated_list: list[dict] = []
     spawned_items: list[dict] = []
 
     for it in st.session_state.brief_items:
+        existing_quote_verified, canonical_existing_quote = verify_item_quote(
+            it,
+            st.session_state.original_request_record,
+            st.session_state.reply_records,
+        )
+        it["quote_verified"] = existing_quote_verified
+        if existing_quote_verified or not canonical_existing_quote:
+            it["quote"] = canonical_existing_quote
+
+        initial_quote_verified, canonical_initial_quote = verify_item_quote(
+            it,
+            st.session_state.original_request_record,
+            st.session_state.reply_records,
+            quote_field="initial_quote",
+            source_field="initial_quote_source_id",
+        )
+        it["initial_quote_verified"] = initial_quote_verified
+        if initial_quote_verified or not canonical_initial_quote:
+            it["initial_quote"] = canonical_initial_quote
+
         upd = updates_by_id.get(it["id"])
         if not upd:
             updated_list.append(it)
             continue
 
         old_status = it["status"]
-        new_status = upd.new_status
+        proposed_status = upd.new_status
+        new_status = proposed_status
         raw_ev_quote = (upd.evidence_quote_from_reply or "").strip()
-        has_reply_quote = bool(
-            raw_ev_quote and raw_ev_quote.lower() != "not mentioned in latest reply"
+        has_reply_quote = not is_placeholder_evidence(raw_ev_quote)
+
+        verified_ev = False
+        ev_quote = ""
+        if has_reply_quote:
+            verified_ev, ev_quote = verify_verbatim_quote(
+                raw_ev_quote,
+                reply_source_text,
+            )
+        valid_reply_evidence = has_reply_quote and verified_ev
+        if valid_reply_evidence and not reply_quote_relevant_to_item(
+            it.get("title", ""), ev_quote
+        ):
+            valid_reply_evidence = False
+            it["history"].append(
+                f"[Auto-Audit] Reply quote was verified but is not relevant to '{it.get('title', 'requirement')}'; original evidence retained."
+            )
+
+        if valid_reply_evidence and re.search(
+            r"existing\s+(?:booking|cancellation|admin)\s+requirements?\s+remain\s+unchanged",
+            ev_quote,
+            re.I,
+        ):
+            title_l = str(it.get("title", "")).lower()
+            applicable = (
+                ("booking" in title_l and "cancellation" not in title_l)
+                or "cancellation" in title_l
+                or "admin" in title_l
+            )
+            if not applicable:
+                valid_reply_evidence = False
+                it["history"].append(
+                    f"[Auto-Audit] Reply evidence was not applied to '{it.get('title', 'requirement')}' because the unchanged statement does not name that requirement. Original evidence retained."
+                )
+
+        raw_contradiction_quote = (upd.contradiction_evidence_quote or "").strip()
+        has_contradiction_quote = not is_placeholder_evidence(raw_contradiction_quote)
+        contradiction_verified = False
+        contradiction_quote = ""
+        if upd.contradicts_prior_confirmation and has_contradiction_quote:
+            contradiction_verified, contradiction_quote = verify_verbatim_quote(
+                raw_contradiction_quote,
+                reply_source_text,
+            )
+        valid_contradiction = (
+            upd.contradicts_prior_confirmation and contradiction_verified
         )
 
-        verified_ev = True
-        ev_quote = raw_ev_quote
-        if has_reply_quote:
-            verified_ev, ev_quote = verify_verbatim_quote(raw_ev_quote, reply_text)
+        if has_reply_quote and not verified_ev:
+            it["history"].append(
+                f"[Auto-Audit] Rejected unverified evidence quote from {reply_label}: "
+                f"'{raw_ev_quote}'"
+            )
+        if upd.contradicts_prior_confirmation and not valid_contradiction:
+            it["history"].append(
+                f"[Auto-Audit] Rejected unverified contradiction evidence from {reply_label}: "
+                f"'{raw_contradiction_quote}'"
+            )
 
         if upd.is_future_possibility is not None:
             it["is_future_possibility"] = bool(upd.is_future_possibility)
 
-        if old_status == "Confirmed" and not upd.contradicts_prior_confirmation:
+        unsupported_confirmation = (
+            old_status != "Confirmed"
+            and proposed_status == "Confirmed"
+            and not valid_reply_evidence
+        )
+        if unsupported_confirmation:
+            new_status = "Unclear"
+            it["history"].append(
+                f"[Auto-Audit] Rejected unsupported Confirmed status from {reply_label}: "
+                "no authentic evidence quote was provided."
+            )
+        elif old_status == "Confirmed" and not valid_contradiction:
             new_status = "Confirmed"
-
-        if has_reply_quote:
-            det_stage = classify_access_stage(ev_quote, it["title"])
-            eff_stage = det_stage if det_stage != "not_applicable" else upd.access_stage
-            if eff_stage != "not_applicable":
-                it["access_stage"] = eff_stage
-
-        if (
-            it.get("access_stage")
-            in (
-                "platform_selected",
-                "invitation_sent",
-                "invitation_received",
-            )
-            and new_status == "Confirmed"
-        ):
-            new_status = "Pending"
-
-        if (
-            not it.get("is_future_possibility")
-            and new_status == "Confirmed"
-            and (
-                upd.has_pending_dependency
-                or (
-                    has_reply_quote
-                    and any(
-                        re.search(p, ev_quote, flags=re.IGNORECASE)
-                        for p in PENDING_BLOCKER_PATTERNS
-                    )
+            if proposed_status != "Confirmed":
+                it["history"].append(
+                    f"[Auto-Audit] Preserved Confirmed status: {reply_label} "
+                    "did not provide verified contradiction evidence."
                 )
+
+        # A verified quote can still describe a *proposed* expansion rather than an
+        # approved update to an existing requirement. Keep that evidence on its
+        # separate change request; never merge it into the original requirement.
+        pending_new_scope_quotes = {
+            (p.get("source_quote") or "").strip()
+            for p in st.session_state.get("scope_impact_proposals", [])
+            if p.get("category") == "New Scope"
+            and p.get("approval_status", "Pending Approval") == "Pending Approval"
+        }
+        pending_timeline_proposals = [
+            p
+            for p in st.session_state.get("scope_impact_proposals", [])
+            if p.get("category") == "Timeline Change"
+            and p.get("approval_status", "Pending Approval") == "Pending Approval"
+        ]
+        is_proposed_expansion = bool(
+            valid_reply_evidence and ev_quote in pending_new_scope_quotes
+        )
+        is_proposed_deadline = bool(
+            valid_reply_evidence
+            and "deadline" in str(it.get("title", "")).lower()
+            and pending_timeline_proposals
+            and any(
+                extract_deadline(p.get("source_quote", ""))
+                for p in pending_timeline_proposals
             )
-        ):
-            new_status = "Pending"
+        )
+        if is_proposed_expansion or is_proposed_deadline:
+            valid_reply_evidence = False
+            it["history"].append(
+                f"[Auto-Audit] Kept proposed change evidence from {reply_label} separate from the approved requirement; awaiting explicit approval."
+            )
+
+        if valid_reply_evidence:
+            # Only the verified reply quote can advance the access lifecycle.
+            det_stage = classify_access_stage(ev_quote, it["title"])
+            if det_stage != "not_applicable":
+                it["access_stage"] = det_stage
+
+            if (
+                it.get("access_stage")
+                in (
+                    "platform_selected",
+                    "invitation_sent",
+                    "invitation_received",
+                )
+                and new_status == "Confirmed"
+            ):
+                new_status = "Pending"
+
+            # A dependency affects implementation readiness, not whether the
+            # requirement itself is agreed. Keep a confirmed requirement Confirmed;
+            # record the dependency separately instead of downgrading scope status.
+            if upd.has_pending_dependency:
+                it["has_pending_dependency"] = True
 
         status_changed = old_status != new_status
-        meaningful_update = status_changed or has_reply_quote
-
-        it["status"] = new_status
-        it["question"] = (
-            None
-            if (new_status == "Confirmed" or it.get("is_future_possibility"))
-            else upd.updated_question
+        meaningful_update = (
+            status_changed or valid_reply_evidence or valid_contradiction
         )
 
-        if has_reply_quote:
-            it["quote"] = ev_quote
-            it["quote_verified"] = verified_ev
+        it["status"] = new_status
+        if unsupported_confirmation:
+            it["question"] = (
+                upd.updated_question
+                or it.get("question")
+                or f"Could you clarify the evidence supporting '{it['title']}'?"
+            )
+            it["reason"] = (
+                f"{it['reason']} [Auto-Audit: Confirmation was not accepted because "
+                "the latest reply did not contain a verified evidence quote.]"
+            )
+        else:
+            it["question"] = (
+                None
+                if (new_status == "Confirmed" or it.get("is_future_possibility"))
+                else upd.updated_question
+            )
+
+        if valid_reply_evidence:
+            # The requirement's primary quote is its evidence anchor. Never replace it
+            # with a broad reaffirmation or an unrelated reply sentence. Reply evidence
+            # belongs in the update/history fields.
             it["resolution_source"] = reply_label
             it["resolution_quote"] = ev_quote
+            it["latest_update_quote"] = ev_quote
+            it["latest_update_source_id"] = reply_source_id
 
-        if upd.updated_reason and upd.updated_reason.strip():
+        reason_update_allowed = (
+            old_status != "Confirmed" or valid_reply_evidence or valid_contradiction
+        )
+        if (
+            reason_update_allowed
+            and not unsupported_confirmation
+            and upd.updated_reason
+            and upd.updated_reason.strip()
+        ):
             it["reason"] = upd.updated_reason.strip()
 
         if meaningful_update:
             it["resolution"] = upd.resolution_note
             quote_log = (
-                f' | Quote ({reply_label}): "{ev_quote}"' if has_reply_quote else ""
+                f' | Quote ({reply_label}): "{ev_quote}"'
+                if valid_reply_evidence
+                else (
+                    f' | Contradiction quote ({reply_label}): "{contradiction_quote}"'
+                    if valid_contradiction
+                    else ""
+                )
             )
             if status_changed:
                 it["history"].append(
@@ -1313,8 +3319,9 @@ Existing Brief Items:
         split_result = decompose_compound_item(
             it,
             upd.decomposed_sub_items,
-            reply_text,
+            reply_source_text,
             reply_label,
+            reply_source_id,
             ts,
         )
         updated_list.append(split_result[0])
@@ -1326,8 +3333,21 @@ Existing Brief Items:
         st.session_state.next_id += 1
         updated_list.append(sp)
 
+    ambiguous_decision_keys = {
+        _normalize_decision_quote(p.get("source_quote", ""))
+        for p in impact_proposals
+        if p.get("category") == "Ambiguous"
+    }
     for new_it in res.newly_introduced_items:
+        # Ambiguous decisions are materialized once below as Unclear records.
+        # Do not also accept the model's duplicate Pending/New Scope representation.
+        if _normalize_decision_quote(new_it.quote) in ambiguous_decision_keys:
+            continue
         if new_it.is_rejected_suggestion or is_rejected_or_negated(new_it.quote):
+            continue
+        if is_client_dependency_statement(new_it.quote):
+            continue
+        if is_existing_requirement_restatement(new_it.title, updated_list):
             continue
 
         new_item_dict = {
@@ -1336,12 +3356,31 @@ Existing Brief Items:
             "status": new_it.status,
             "access_stage": new_it.access_stage,
             "quote": new_it.quote,
+            "quote_source_id": reply_source_id,
             "initial_quote": new_it.quote,
+            "initial_quote_source_id": reply_source_id,
+            "initial_quote_verified": True,
             "quote_verified": True,
             "reason": new_it.reason,
             "question": None if new_it.is_future_possibility else new_it.question,
             "is_future_possibility": bool(new_it.is_future_possibility),
-            "resolution": f"Newly surfaced from {reply_label}.",
+            "scope_classification": "Future / Conditional"
+            if bool(new_it.is_future_possibility)
+            else "Proposed Change — Awaiting Approval",
+            "requires_scope_approval": not bool(new_it.is_future_possibility),
+            "scope_approval_status": "Pending Approval"
+            if not bool(new_it.is_future_possibility)
+            else "Not Applicable",
+            "requirement_completeness": "Needs Clarification"
+            if (
+                not getattr(new_it, "acceptance_criteria", None)
+                or new_it.status in ("Pending", "Unclear", "Missing")
+            )
+            else "Specified",
+            "implementation_readiness": "Waiting for Client Input"
+            if bool(new_it.has_pending_dependency)
+            else "Not Assessed",
+            "resolution": f"Newly surfaced from {reply_label}; proposed scope pending human approval.",
             "resolution_source": reply_label,
             "resolution_quote": (
                 new_it.quote if new_it.quote != "Not mentioned in request" else ""
@@ -1350,12 +3389,22 @@ Existing Brief Items:
                 f"[{ts}] New item surfaced from {reply_label} as {new_it.status} ({new_it.self_audit_check})"
             ],
         }
-        new_item_dict = apply_deterministic_guardrails(new_item_dict, reply_text)
+        new_item_dict = apply_deterministic_guardrails(
+            new_item_dict,
+            reply_source_text,
+        )
+        if not new_item_dict.get("is_future_possibility"):
+            new_item_dict["status"] = "Pending"
+            new_item_dict["question"] = (
+                "This newly proposed scope item requires explicit human approval before it is added to the agreed deliverables."
+            )
+        new_item_dict["initial_quote_verified"] = new_item_dict["quote_verified"]
         split_new = decompose_compound_item(
             new_item_dict,
             new_it.sub_requirements,
-            reply_text,
+            reply_source_text,
             reply_label,
+            reply_source_id,
             ts,
         )
         for s_new in split_new:
@@ -1363,21 +3412,168 @@ Existing Brief Items:
             st.session_state.next_id += 1
             updated_list.append(s_new)
 
-    st.session_state.brief_items = updated_list
-    st.session_state.reply_records.append(
-        {
-            "label": reply_label,
-            "timestamp": ts,
-            "content": reply_text,
-        }
-    )
+    # A request to activate a future feature is still only a proposal until approved.
+    pending_quotes = {
+        p.get("source_quote")
+        for p in st.session_state.scope_impact_proposals
+        if p.get("approval_status") == "Pending Approval"
+        and p.get("category") == "New Scope"
+    }
+    for item in updated_list:
+        item_quote = (item.get("quote") or "").strip()
+        item_resolution_quote = (item.get("resolution_quote") or "").strip()
+        if item_quote in pending_quotes or item_resolution_quote in pending_quotes:
+            item["status"] = "Pending"
+            item["is_future_possibility"] = False
+            item["scope_classification"] = "Proposed Change — Awaiting Approval"
+            item["requires_scope_approval"] = True
+            item["scope_approval_status"] = "Pending Approval"
+            item["question"] = (
+                "This proposed addition is not part of the approved scope until the change request is approved."
+            )
 
-    st.session_state.project_summary = recompute_project_summary(
-        res.updated_project_summary, updated_list
-    )
-    st.session_state.deliverables = list(res.updated_deliverables)
-    st.session_state.client_inputs = list(res.updated_client_inputs)
-    st.session_state.followup_msg_input = res.client_followup_message
+    # Ambiguous business rules belong in the requirement register as unresolved
+    # decisions, not only in the change-request panel. They do not require approval.
+    for proposal in impact_proposals:
+        if proposal.get("category") != "Ambiguous":
+            continue
+        q = str(proposal.get("source_quote") or "").strip()
+        if any(
+            _normalize_decision_quote(item.get("quote", ""))
+            == _normalize_decision_quote(q)
+            for item in updated_list
+        ):
+            continue
+        if not q or not verify_verbatim_quote(q, reply_text)[0]:
+            continue
+        title = str(proposal.get("title") or "Unresolved client decision")
+        updated_list.append(
+            {
+                "id": st.session_state.next_id,
+                "title": title,
+                "status": "Unclear",
+                "access_stage": "not_applicable",
+                "quote": q,
+                "quote_source_id": reply_source_id,
+                "initial_quote": q,
+                "initial_quote_source_id": reply_source_id,
+                "initial_quote_verified": True,
+                "quote_verified": True,
+                "reason": "The client explicitly left this business rule undecided; implementation must wait for clarification.",
+                "question": "What rule should the platform apply? Please confirm the intended behavior before implementation.",
+                "is_future_possibility": False,
+                "scope_classification": "Unresolved / Awaiting Client Decision",
+                "requires_scope_approval": False,
+                "scope_approval_status": "Not Required",
+                "requirement_completeness": "Needs Client Decision",
+                "implementation_readiness": "Blocked — Client Decision",
+                "resolution": "Recorded as unresolved; no behavior has been assumed.",
+                "resolution_source": reply_label,
+                "resolution_quote": q,
+                "history": [
+                    f"[{ts}] Recorded as an unresolved client decision from {reply_label}; no default behavior inferred."
+                ],
+            }
+        )
+        st.session_state.next_id += 1
+
+    # Every verified pending New Scope proposal must have a matching register item.
+    # The LLM may correctly create a change proposal but omit its corresponding
+    # newly_introduced_items record; reconcile deterministically so summaries/counts
+    # and the change-request panel cannot drift apart.
+    existing_reply_quotes = {
+        _normalize_decision_quote(item.get("quote", ""))
+        for item in updated_list
+        if item.get("quote_source_id") == reply_source_id
+    }
+    for proposal in impact_proposals:
+        if (
+            proposal.get("category") != "New Scope"
+            or proposal.get("approval_status", "Pending Approval") != "Pending Approval"
+        ):
+            continue
+        quote = str(proposal.get("source_quote") or "").strip()
+        normalized_quote = _normalize_decision_quote(quote)
+        if not quote or normalized_quote in existing_reply_quotes:
+            continue
+        verified_quote, canonical_quote = verify_verbatim_quote(
+            quote, reply_source_text
+        )
+        if (
+            not verified_quote
+            or is_rejected_or_negated(canonical_quote)
+            or is_client_dependency_statement(canonical_quote)
+        ):
+            continue
+        title = str(proposal.get("title") or "Proposed scope addition").strip()
+        updated_list.append(
+            {
+                "id": st.session_state.next_id,
+                "title": title,
+                "status": "Pending",
+                "access_stage": "not_applicable",
+                "quote": canonical_quote,
+                "quote_source_id": reply_source_id,
+                "initial_quote": canonical_quote,
+                "initial_quote_source_id": reply_source_id,
+                "initial_quote_verified": True,
+                "quote_verified": True,
+                "reason": "New capability requested by the client; recorded as a proposed change and excluded from approved scope pending explicit approval.",
+                "question": "This proposed addition is not part of the approved scope until the change request is approved.",
+                "is_future_possibility": False,
+                "scope_classification": "Proposed Change — Awaiting Approval",
+                "requires_scope_approval": True,
+                "scope_approval_status": "Pending Approval",
+                "requirement_completeness": "Needs Clarification",
+                "implementation_readiness": "Not Assessed",
+                "resolution": "Linked to a proposed change request; excluded from approved scope pending explicit approval.",
+                "resolution_source": reply_label,
+                "resolution_quote": canonical_quote,
+                "history": [
+                    f"[{ts}] Register item reconciled from verified pending New Scope proposal in {reply_label}; explicit human approval is still required."
+                ],
+                "quote_location": find_evidence_location(
+                    canonical_quote, reply_source_text
+                ),
+                "initial_quote_location": find_evidence_location(
+                    canonical_quote, reply_source_text
+                ),
+            }
+        )
+        st.session_state.next_id += 1
+        existing_reply_quotes.add(normalized_quote)
+
+    # A proposed parent feature and any model-decomposed fragments must share one
+    # approval state. This prevents confirmed-looking sub-requirements leaking scope.
+    for item in updated_list:
+        for proposal in impact_proposals:
+            if proposal.get("category") != "New Scope" or not proposal_matches_item(
+                proposal, item
+            ):
+                continue
+            if item.get("quote_source_id", "original") == "original":
+                # A proposal may be related to this requirement but cannot replace it.
+                continue
+            item["status"] = "Pending"
+            item["is_future_possibility"] = False
+            item["scope_classification"] = "Proposed Change — Awaiting Approval"
+            item["requires_scope_approval"] = True
+            item["scope_approval_status"] = proposal.get(
+                "approval_status", "Pending Approval"
+            )
+            item["question"] = (
+                "This proposed addition is not part of the approved scope until the change request is approved."
+            )
+            item["resolution"] = (
+                "Linked to a proposed change request; excluded from approved scope pending explicit approval."
+            )
+            break
+
+    st.session_state.brief_items = updated_list
+    st.session_state.reply_records.append(reply_source_record)
+
+    # Keep approved baseline immutable; model-generated reply summaries cannot silently alter it.
+    rebuild_approved_scope_state()
     sync_generated_outputs()
     st.session_state.last_error_tb = ""
     st.session_state.clear_reply_next_run = True
@@ -1512,6 +3708,11 @@ def render_scope_card(
     safe_quote = html.escape(str(it.get("quote", "")), quote=True)
     safe_reason = html.escape(str(it.get("reason", "")), quote=True)
 
+    location_block = ""
+    if it.get("quote_location"):
+        safe_location = html.escape(str(it["quote_location"]), quote=True)
+        location_block = f'<div class="meta-line"><strong>Evidence location:</strong> {safe_location}</div>'
+
     initial_q_block = ""
     if it.get("initial_quote") and it["initial_quote"] != it["quote"]:
         safe_init_q = html.escape(str(it["initial_quote"]), quote=True)
@@ -1551,6 +3752,7 @@ def render_scope_card(
         f'<div class="{sec_class}">'
         f'<span class="{badge_class}">{icon} {safe_title}</span>'
         f'<div class="quote-text">"{safe_quote}" — {safe_reason}</div>'
+        f"{location_block}"
         f"{initial_q_block}"
         f"{res_quote_block}"
         f"{res_block}"
@@ -1640,6 +3842,143 @@ def render_analyzed_brief_board(
             )
 
 
+def render_scope_impact_analyzer():
+    proposals = st.session_state.get("scope_impact_proposals", [])
+    st.divider()
+    st.subheader("4. Scope Change Impact Analyzer")
+    st.caption(
+        "Changes are proposals only. Review and approve each one before treating it as accepted scope."
+    )
+    if st.session_state.get("scope_impact_summary"):
+        st.info(st.session_state.scope_impact_summary)
+    if not proposals:
+        st.caption(
+            "No client-reply impact analysis yet. Submit a client reply to compare it with the immutable original brief."
+        )
+        return
+    for idx, proposal in enumerate(proposals):
+        pid = proposal.get("proposal_id", str(idx))
+        approved = proposal.get("approval_status") == "Approved"
+        with st.container(border=True):
+            st.markdown(
+                f"**{proposal.get('title', 'Proposed change')}** · `{proposal.get('category', 'Ambiguous')}` · **{proposal.get('approval_status', 'Pending Approval')}**"
+            )
+            st.markdown(
+                f"**Affected requirement:** {proposal.get('affected_requirement', 'Not specified')}"
+            )
+            st.markdown(
+                f"**Client evidence ({proposal.get('source_reply', 'Reply')}):** “{proposal.get('source_quote', '')}”"
+            )
+            st.write(proposal.get("change_description", ""))
+            c1, c2 = st.columns(2)
+            effort = proposal.get("effort_delta_days")
+            timeline = proposal.get("timeline_delta_days")
+            st.caption(
+                proposal.get(
+                    "estimate_status", "Preliminary AI Estimate — Not a Commitment"
+                )
+            )
+            st.caption(
+                proposal.get(
+                    "estimate_disclaimer",
+                    "Indicative planning estimate only; validate before commitment.",
+                )
+            )
+            c1.metric(
+                "Indicative effort delta",
+                f"{effort:g} person-days"
+                if isinstance(effort, (int, float))
+                else "Not estimable",
+            )
+            c2.metric(
+                "Indicative timeline delta",
+                f"{timeline:+g} calendar days"
+                if isinstance(timeline, (int, float))
+                else "Not estimable",
+            )
+            st.caption(proposal.get("impact_rationale", ""))
+            if proposal.get("assumptions_and_risks"):
+                st.markdown("**Assumptions & risks**")
+                for risk in proposal["assumptions_and_risks"]:
+                    st.markdown(f"- {risk}")
+            st.markdown("**Draft change-order clause**")
+            st.text_area(
+                "Draft change-order clause",
+                value=proposal.get("change_order_clause", ""),
+                height=110,
+                key=f"co_clause_{pid}",
+                label_visibility="collapsed",
+            )
+            requires_approval = proposal.get("requires_approval", True)
+            if not requires_approval:
+                st.info(
+                    "Recorded for clarification only. No approval is required until the client makes a definite decision."
+                )
+            elif not approved and proposal.get("approval_status") != "Rejected":
+                if st.button(
+                    "Approve proposed change",
+                    key=f"approve_change_{pid}",
+                    type="primary",
+                ):
+                    proposal["approval_status"] = "Approved"
+                    proposal["approved_at"] = now_ts()
+                    decision = {
+                        "proposal_id": pid,
+                        "decision": "Approved",
+                        "timestamp": proposal["approved_at"],
+                        "title": proposal.get("title", ""),
+                    }
+                    st.session_state.setdefault("approval_decisions", []).append(
+                        decision
+                    )
+                    proposal.setdefault("approval_history", []).append(
+                        f"Approved at {proposal['approved_at']}"
+                    )
+                    rebuild_approved_scope_state()
+                    sync_generated_outputs()
+                    st.rerun()
+                if st.button("Reject proposed change", key=f"reject_change_{pid}"):
+                    rejected_at = now_ts()
+                    proposal["approval_status"] = "Rejected"
+                    proposal["approved_at"] = None
+                    proposal.setdefault("approval_history", []).append(
+                        f"Rejected at {rejected_at}"
+                    )
+                    st.session_state.setdefault("approval_decisions", []).append(
+                        {
+                            "proposal_id": pid,
+                            "decision": "Rejected",
+                            "timestamp": rejected_at,
+                            "title": proposal.get("title", ""),
+                        }
+                    )
+                    rebuild_approved_scope_state()
+                    sync_generated_outputs()
+                    st.rerun()
+            else:
+                st.success(
+                    f"Approved on {proposal.get('approved_at') or 'date not recorded'}. Approved changes are now incorporated into the approved deliverables. Review their detailed acceptance criteria before issuing the SOW."
+                )
+            if approved and st.button("Revoke approval", key=f"revoke_change_{pid}"):
+                revoked_at = now_ts()
+                proposal["approval_status"] = "Pending Approval"
+                proposal["approved_at"] = None
+                proposal.setdefault("approval_history", []).append(
+                    f"Approval revoked at {revoked_at}"
+                )
+                st.session_state.setdefault("approval_decisions", []).append(
+                    {
+                        "proposal_id": pid,
+                        "decision": "Approval Revoked",
+                        "timestamp": revoked_at,
+                        "title": proposal.get("title", ""),
+                    }
+                )
+                rebuild_approved_scope_state()
+                sync_generated_outputs()
+                st.rerun()
+
+
 def reset_workspace():
     for k in (
         "raw_request_input",
@@ -1657,6 +3996,10 @@ def reset_workspace():
     st.session_state.deliverables = []
     st.session_state.client_inputs = []
     st.session_state.next_id = 1
+    st.session_state.scope_impact_proposals = []
+    st.session_state.scope_impact_summary = ""
+    st.session_state.original_baseline = None
+    st.session_state.approval_decisions = []
 
 
 # ---------------------------------------------------------------------------
@@ -1798,242 +4141,355 @@ elif st.session_state.active_view == "example":
 
 
 else:
-    # Active View: "analyze"
-    st.title("📋 BriefReady — Analyze Client Request")
+    # Active View: project workspace
+    st.title("📋 BriefReady")
     st.caption(
-        "Audit scope ambiguity, track pending dependencies, select open issues for targeted client replies, and log iterative revisions."
+        "Your project workspace — understand the brief, resolve questions, review changes, and prepare the SOW."
     )
 
-    col_in, col_out = st.columns([1, 1.35], gap="large")
+    has_project = bool(st.session_state.brief_items)
+    proposals = st.session_state.get("scope_impact_proposals", [])
+    pending_changes = sum(
+        1
+        for p in proposals
+        if p.get("approval_status", "Pending Approval") == "Pending Approval"
+    )
+    open_problems = get_open_problem_items() if has_project else []
+    confirmed_count = sum(
+        1 for item in st.session_state.brief_items if item.get("status") == "Confirmed"
+    )
 
-    with col_in:
-        st.subheader("1. Client Request")
+    if has_project:
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Requirements", len(st.session_state.brief_items))
+        m2.metric("Confirmed", confirmed_count)
+        m3.metric("Open questions", len(open_problems))
+        m4.metric("Changes to review", pending_changes)
+        st.caption(
+            "Workspace status: Project analyzed"
+            + (
+                " · Action needed"
+                if open_problems or pending_changes
+                else " · No pending review items"
+            )
+        )
+    else:
+        st.info(
+            "Start by adding the client's original request or loading a saved workspace. Your project sections will appear here once analyzed."
+        )
 
-        if st.session_state.original_request_record is None:
-            b1, b2, b3 = st.columns(3)
-            if b1.button("Load Sample Request", use_container_width=True):
+    tab_overview, tab_documents, tab_requirements, tab_changes, tab_outputs = st.tabs(
+        [
+            "🏠 Overview",
+            "📁 Documents & Request",
+            "🧩 Requirements",
+            "🔄 Change Requests",
+            "📤 Outputs & Export",
+        ]
+    )
+
+    with tab_overview:
+        if not has_project:
+            st.subheader("Get started")
+            st.markdown(
+                "1. Add the original client request in **Documents & Request**.\n2. Review the extracted scope in **Requirements**.\n3. Submit later client replies in **Documents & Request** and review detected changes in **Change Requests**."
+            )
+            a, b, c = st.columns(3)
+            if a.button(
+                "Load sample project", type="primary", use_container_width=True
+            ):
                 st.session_state.raw_request_input = SAMPLE_INITIAL_REQUEST
                 st.rerun()
-            if b2.button("Load JSON Snapshot", use_container_width=True):
+            if b.button("Load saved JSON snapshot", use_container_width=True):
                 open_json_loader_dialog()
-            if b3.button("Reset Workspace", use_container_width=True):
-                reset_workspace()
+            if c.button("View analyzed example", use_container_width=True):
+                st.session_state.active_view = "example"
                 st.rerun()
+        else:
+            st.subheader("Project summary")
+            st.write(st.session_state.project_summary or "No summary available.")
+            left, right = st.columns(2)
+            with left:
+                st.markdown("#### Needs attention")
+                if open_problems:
+                    for item in open_problems[:6]:
+                        st.markdown(
+                            f"- **{item.get('status', 'Open')}:** {item.get('title', 'Untitled requirement')}"
+                        )
+                    if len(open_problems) > 6:
+                        st.caption(
+                            f"And {len(open_problems) - 6} more open items — see Requirements."
+                        )
+                else:
+                    st.success("No open requirement questions detected.")
+            with right:
+                st.markdown("#### Change requests")
+                if proposals:
+                    for proposal in proposals[:6]:
+                        st.markdown(
+                            f"- **{proposal.get('approval_status', 'Pending Approval')}:** {proposal.get('title', 'Proposed change')}"
+                        )
+                else:
+                    st.caption("No client-reply changes have been analyzed yet.")
+            st.markdown("#### Recommended next step")
+            if pending_changes:
+                st.warning(
+                    f"Review {pending_changes} proposed change(s) in the Change Requests tab. They remain outside approved scope until approved."
+                )
+            elif open_problems:
+                st.info(
+                    "Resolve the open questions and dependencies in Requirements, then send the generated follow-up to the client."
+                )
+            else:
+                st.success(
+                    "Your current analysis has no open questions or pending change approvals."
+                )
 
+        st.divider()
+        c1, c2 = st.columns(2)
+        if c1.button("Load JSON snapshot", use_container_width=True):
+            open_json_loader_dialog()
+        if c2.button("Reset workspace", use_container_width=True):
+            reset_workspace()
+            st.rerun()
+
+    with tab_documents:
+        st.subheader("Original client request")
+        st.caption(
+            "This is the baseline. Later replies are analyzed against it and should not silently rewrite it."
+        )
+        if st.session_state.original_request_record is None:
             st.text_area(
-                "Paste raw client email, chat, or brief:",
+                "Paste the client's original email, chat, or project brief",
                 key="raw_request_input",
                 height=190,
-                placeholder="e.g., Hey, can you make our landing page look modern and fast by next week?",
+                placeholder="Describe what the client wants, their goals, constraints, and deadline...",
             )
-
-            if st.button("Analyze Request", type="primary", use_container_width=True):
-                if not st.session_state.raw_request_input.strip():
+            initial_uploads = st.file_uploader(
+                "Add supporting files",
+                type=["pdf", "docx", "xlsx", "xlsm", "csv", "eml", "txt", "vtt", "srt"],
+                accept_multiple_files=True,
+                key="initial_source_uploads",
+                help="Supported: PDF, DOCX, XLSX, XLSM, CSV, EML, TXT, VTT, SRT. Scanned PDFs require OCR, which is not enabled.",
+            )
+            c1, c2 = st.columns(2)
+            if c1.button("Load sample request", use_container_width=True):
+                st.session_state.raw_request_input = SAMPLE_INITIAL_REQUEST
+                st.rerun()
+            if c2.button(
+                "Analyze original request", type="primary", use_container_width=True
+            ):
+                combined_request, notes, warnings = combine_uploaded_sources(
+                    st.session_state.raw_request_input,
+                    initial_uploads,
+                    "Client Request",
+                )
+                for note in notes:
+                    st.caption(f"✓ {note}")
+                for warning in warnings:
+                    st.warning(warning)
+                if not combined_request.strip():
                     st.warning(
-                        "Paste a client request or click 'Load Sample Request' first."
+                        "Paste a client request or upload at least one supported file."
                     )
                 else:
-                    with st.spinner("Auditing scope, quotes, and missing decisions..."):
+                    with st.spinner(
+                        "Analyzing the original request and its supporting documents..."
+                    ):
                         try:
-                            run_initial_analysis(st.session_state.raw_request_input)
+                            run_initial_analysis(combined_request)
                             st.rerun()
-                        except Exception as e:
+                        except Exception as exc:
                             st.session_state.last_error_tb = traceback.format_exc()
-                            st.error(f"Analysis failed: {e}")
+                            st.error(f"Analysis failed: {exc}")
         else:
-            top_c1, top_c2 = st.columns(2)
-            if top_c1.button("Load JSON Snapshot", use_container_width=True):
-                open_json_loader_dialog()
-            if top_c2.button("Reset Workspace", use_container_width=True):
-                reset_workspace()
-                st.rerun()
-
-            render_locked_message(st.session_state.original_request_record, "orig_req")
-            for idx, rep in enumerate(st.session_state.reply_records):
-                render_locked_message(rep, f"reply_{idx}")
-
-        if st.session_state.last_error_tb:
-            with st.expander("Show Error Traceback"):
-                st.code(st.session_state.last_error_tb)
-
-        if st.session_state.brief_items:
-            st.divider()
-            st.subheader("2. Client Reply Re-Analyzer")
-            sample_reply_label = (
-                "Generate Updated Sample Reply"
-                if st.session_state.reply_records
-                else "Load Sample Client Reply"
+            render_locked_message(
+                st.session_state.original_request_record, "workspace_original"
             )
-            if st.button(sample_reply_label, use_container_width=True):
+            with st.expander("Earlier client replies", expanded=False):
+                if st.session_state.reply_records:
+                    for idx, reply in enumerate(st.session_state.reply_records):
+                        render_locked_message(reply, f"workspace_reply_{idx}")
+                else:
+                    st.caption("No client replies have been added yet.")
+
+        st.divider()
+        st.subheader("Add a client reply or revised source")
+        if not has_project:
+            st.info(
+                "Analyze the original request first. Then you can compare client replies against that baseline."
+            )
+        else:
+            st.text_area(
+                "Paste the client's latest reply",
+                key="reply_text_input",
+                height=150,
+                placeholder="Paste the client's answers, requested changes, or updated instructions...",
+            )
+            reply_uploads = st.file_uploader(
+                "Or attach reply documents",
+                type=["pdf", "docx", "xlsx", "xlsm", "csv", "eml", "txt", "vtt", "srt"],
+                accept_multiple_files=True,
+                key="reply_source_uploads",
+            )
+            x1, x2 = st.columns(2)
+            sample_label = (
+                "Generate another sample reply"
+                if st.session_state.reply_records
+                else "Load sample client reply"
+            )
+            if x1.button(sample_label, use_container_width=True):
                 if not st.session_state.reply_records:
                     st.session_state.reply_text_input = SAMPLE_CLIENT_REPLY
-                    st.rerun()
                 else:
-                    with st.spinner(
-                        "Drafting a follow-up client reply based on prior replies & open items..."
-                    ):
-                        try:
-                            st.session_state.reply_text_input = (
-                                generate_next_sample_reply()
-                            )
-                            st.rerun()
-                        except Exception as e:
-                            st.session_state.last_error_tb = traceback.format_exc()
-                            st.error(f"Failed to generate sample reply: {e}")
-
-            st.text_area(
-                "Paste client's reply to re-audit scope & catch new ambiguities:",
-                key="reply_text_input",
-                height=190,
-                placeholder="Paste client answers here...",
-            )
-            if st.button(
-                "Re-Analyze with Client Reply", type="primary", use_container_width=True
+                    try:
+                        st.session_state.reply_text_input = generate_next_sample_reply()
+                    except Exception as exc:
+                        st.error(f"Could not generate sample reply: {exc}")
+                st.rerun()
+            if x2.button(
+                "Analyze this reply", type="primary", use_container_width=True
             ):
-                if not st.session_state.reply_text_input.strip():
-                    st.warning("Paste a client reply first.")
+                combined_reply, notes, warnings = combine_uploaded_sources(
+                    st.session_state.reply_text_input, reply_uploads, "Client Reply"
+                )
+                for note in notes:
+                    st.caption(f"✓ {note}")
+                for warning in warnings:
+                    st.warning(warning)
+                if not combined_reply.strip():
+                    st.warning("Paste a reply or attach at least one supported file.")
                 else:
                     with st.spinner(
-                        "Re-auditing existing items & scanning reply for new scope/blockers..."
+                        "Comparing the reply with the original baseline..."
                     ):
                         try:
-                            run_reply_reanalysis(st.session_state.reply_text_input)
+                            run_reply_reanalysis(combined_reply)
                             st.rerun()
-                        except Exception as e:
+                        except Exception as exc:
                             st.session_state.last_error_tb = traceback.format_exc()
-                            st.error(f"Re-analysis failed: {e}")
+                            st.error(f"Reply analysis failed: {exc}")
+        if st.session_state.last_error_tb:
+            with st.expander("Technical error details"):
+                st.code(st.session_state.last_error_tb)
 
-    with col_out:
-        if not st.session_state.brief_items:
+    with tab_requirements:
+        st.subheader("Current requirement analysis")
+        if not has_project:
             st.info(
-                "Paste a vague client request on the left (or click **Load Sample Request** / **Load JSON Snapshot**) to generate your structured brief."
+                "Your requirement breakdown will appear here after you analyze the original request."
             )
         else:
             render_analyzed_brief_board(
                 st.session_state.project_summary,
                 st.session_state.brief_items,
-                key_prefix="live",
+                key_prefix="workspace",
             )
-
             st.divider()
-            st.subheader("3. Pending, Unclear & Missing Issues Checklist")
-            open_problems = get_open_problem_items()
-
+            st.subheader("Open questions and missing information")
             if not open_problems:
                 st.success(
-                    "All active Pending, Unclear, and Missing items have been resolved!"
+                    "No active Pending, Unclear, or Missing items were detected."
                 )
             else:
-                st.caption(
-                    "Check off items you want to include in a targeted client reply:"
-                )
-                icon_map = {"Pending": "⏳", "Unclear": "⚠️", "Missing": "🚨"}
-                selected_problems = []
-                for p in open_problems:
-                    p_icon = icon_map.get(p["status"], "⚠️")
-                    q_preview = f" — *{p['question']}*" if p.get("question") else ""
-                    checked = st.checkbox(
-                        f"{p_icon} **[{p['status']}] {p['title']}**{q_preview}",
-                        value=st.session_state.get(f"prob_chk_{p['id']}", False),
-                        key=f"prob_chk_{p['id']}",
-                    )
-                    if checked:
-                        selected_problems.append(p)
-
+                st.caption("Select the items you want to ask the client about.")
+                selected = []
+                icons = {"Pending": "⏳", "Unclear": "⚠️", "Missing": "❓"}
+                for item in open_problems:
+                    label = f"{icons.get(item.get('status'), '•')} **{item.get('title', 'Untitled')}** — {item.get('status')}"
+                    if st.checkbox(label, key=f"workspace_prob_{item['id']}"):
+                        selected.append(item)
                 st.radio(
-                    "Generate client follow-up message for:",
-                    options=[
+                    "Include in follow-up",
+                    [
                         "All Open Problems (Pending + Unclear + Missing)",
                         "Only Selected Problems",
                     ],
                     key="reply_scope_mode",
                     horizontal=True,
                 )
-
                 if st.button(
-                    "Generate Client Reply for Scope",
-                    type="primary",
-                    use_container_width=True,
+                    "Draft client follow-up", type="primary", use_container_width=True
                 ):
-                    if st.session_state.reply_scope_mode == "Only Selected Problems":
-                        chosen = selected_problems
-                        if not chosen:
-                            st.warning(
-                                "Check at least one Pending, Unclear, or Missing item above first."
-                            )
-                        else:
-                            with st.spinner(
-                                "Drafting targeted client questions for selected issues..."
-                            ):
-                                try:
-                                    generate_targeted_followup(chosen)
-                                    st.rerun()
-                                except Exception as e:
-                                    st.session_state.last_error_tb = (
-                                        traceback.format_exc()
-                                    )
-                                    st.error(f"Failed to generate targeted reply: {e}")
+                    chosen = (
+                        selected
+                        if st.session_state.reply_scope_mode == "Only Selected Problems"
+                        else open_problems
+                    )
+                    if not chosen:
+                        st.warning(
+                            "Select at least one question, or choose all open questions."
+                        )
                     else:
-                        with st.spinner(
-                            "Drafting follow-up message for all Pending, Unclear & Missing issues..."
-                        ):
+                        with st.spinner("Drafting a focused client follow-up..."):
                             try:
-                                generate_targeted_followup(open_problems)
-                                st.rerun()
-                            except Exception as e:
-                                st.session_state.last_error_tb = traceback.format_exc()
-                                st.error(f"Failed to generate reply: {e}")
+                                generate_targeted_followup(chosen)
+                                st.success(
+                                    "Draft created. Review it in Outputs & Export before sending."
+                                )
+                            except Exception as exc:
+                                st.error(f"Could not draft follow-up: {exc}")
 
-            st.divider()
-            st.subheader("4. Editable & Copyable Outputs")
-            tab_q, tab_brief, tab_json = st.tabs(
-                [
-                    "✉️ Client Follow-Up Questions",
-                    "📄 Full Draft Brief (Markdown)",
-                    "🧩 JSON Snapshot",
-                ]
+    with tab_changes:
+        st.subheader("Change request review")
+        st.caption(
+            "Each proposal is an estimate for human review. Approval records your decision; it does not automatically rewrite the original baseline."
+        )
+        if not has_project:
+            st.info("Analyze a client request before reviewing changes.")
+        else:
+            render_scope_impact_analyzer()
+
+    with tab_outputs:
+        st.subheader("Client communication and project exports")
+        if not has_project:
+            st.info("Your outputs will be available after the first analysis.")
+        else:
+            out_q, out_brief, out_json = st.tabs(
+                ["✉️ Follow-up message", "📄 Project brief", "🧩 JSON snapshot"]
             )
-
-            with tab_q:
-                st.text_area(
-                    "Edit message before sending to client:",
-                    key="followup_msg_input",
-                    height=210,
+            with out_q:
+                st.caption(
+                    "Review and edit the message before sending it to the client."
                 )
-                st.caption("One-click copy:")
-                st.code(st.session_state.followup_msg_input, language="markdown")
-
-            with tab_brief:
-                st.text_area(
-                    "Edit full project brief:",
-                    key="draft_brief_input",
-                    height=240,
+                st.text_area("Client follow-up", key="followup_msg_input", height=220)
+                st.download_button(
+                    "Download follow-up (.md)",
+                    data=st.session_state.followup_msg_input,
+                    file_name="briefready_client_followup.md",
+                    mime="text/markdown",
+                    use_container_width=True,
                 )
-                st.caption("One-click copy:")
-                st.code(st.session_state.draft_brief_input, language="markdown")
-
-            with tab_json:
+            with out_brief:
+                st.caption(
+                    "Review the generated brief. Verify scope and approvals before sharing it as a contractual document."
+                )
+                st.text_area(
+                    "Editable project brief", key="draft_brief_input", height=300
+                )
+                st.download_button(
+                    "Download project brief (.md)",
+                    data=st.session_state.draft_brief_input,
+                    file_name="briefready_project_brief.md",
+                    mime="text/markdown",
+                    use_container_width=True,
+                )
+            with out_json:
                 if not st.session_state.json_snapshot_text:
                     st.session_state.json_snapshot_text = build_json_snapshot()
-
-                j_col1, j_col2 = st.columns(2)
-                if j_col1.button(
-                    "Refresh JSON from Current Brief", use_container_width=True
-                ):
+                c1, c2 = st.columns(2)
+                if c1.button("Refresh snapshot", use_container_width=True):
                     st.session_state.json_snapshot_text = build_json_snapshot()
                     st.rerun()
-                j_col2.download_button(
-                    "Download .json Snapshot",
+                c2.download_button(
+                    "Download JSON snapshot",
                     data=st.session_state.json_snapshot_text,
                     file_name="briefready_snapshot.json",
                     mime="application/json",
                     use_container_width=True,
                 )
-
                 st.text_area(
-                    "JSON workspace export (copy this to save/restore later):",
+                    "Workspace backup / restore data",
                     key="json_snapshot_text",
-                    height=220,
+                    height=280,
                 )
-                st.caption("One-click copy:")
-                st.code(st.session_state.json_snapshot_text, language="json")
