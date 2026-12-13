@@ -535,7 +535,10 @@ def get_open_items(items: list) -> list:
     return [
         it
         for it in items
-        if not it.get("is_future_possibility") and it.get("status") in OPEN_STATUSES
+        if not it.get("is_future_possibility")
+        and it.get("status") in OPEN_STATUSES
+        # change requests awaiting the FREELANCER's approval are not questions for the client
+        and not it.get("requires_scope_approval")
     ]
 
 

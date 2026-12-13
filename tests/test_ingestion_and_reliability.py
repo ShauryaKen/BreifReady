@@ -1,4 +1,3 @@
-from pathlib import Path
 """Improvement 1 (multi-format ingestion) + reliability behaviours of the full app."""
 import json
 import os
@@ -13,8 +12,7 @@ from streamlit.testing.v1 import AppTest
 import briefready_export as ex
 
 HERE = os.path.dirname(__file__)
-ROOT = Path(__file__).resolve().parents[1]
-APP = ROOT / 'main.py'
+APP = os.path.join(HERE, "../main.py")
 
 
 # ---------------------------------------------------------------------------

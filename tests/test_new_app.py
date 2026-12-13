@@ -1,4 +1,3 @@
-from pathlib import Path
 """Smoke tests for app.py (the full app) with a FAKE Gemini client."""
 import json
 import os
@@ -7,8 +6,7 @@ import types as pytypes
 
 from streamlit.testing.v1 import AppTest
 
-ROOT = Path(__file__).resolve().parents[1]
-APP = ROOT / 'main.py'
+APP = os.path.join(os.path.dirname(__file__), "../main.py")
 
 REQUEST = (
     "Hi, we want a booking website with basic analytics tracking hooked up. "
@@ -107,7 +105,7 @@ def test_sow_has_exclusions_signoff_and_no_stale_deliverables(monkeypatch):
     at = click(at, "Generate / Refresh SOW")
     assert not at.exception, at.exception
     sow = at.session_state["sow_input"]
-    assert "Declined by client: Blog" in sow
+    assert "Excluded in the original request: Blog" in sow
     assert "Deferred / conditional, not committed: Mobile app" in sow
     assert "### Sign-off schedule" in sow and "Acceptance of: Booking website" in sow
     # the AI-written checklist said "Mobile app (assumed)"; it must not leak into the SoW
