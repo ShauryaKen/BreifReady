@@ -1086,8 +1086,9 @@ def classify_llm_error(exc: Exception):
 
 
 class LLMError(RuntimeError):
-    """Raised with a user-friendly message; original details stay in __cause__."""
+    """Raised with a provider-safe user message and optional retry delay."""
 
-    def __init__(self, user_message: str):
+    def __init__(self, user_message: str, retry_after_s: float | None = None):
         super().__init__(user_message)
         self.user_message = user_message
+        self.retry_after_s = retry_after_s

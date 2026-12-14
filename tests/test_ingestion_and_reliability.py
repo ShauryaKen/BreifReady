@@ -129,6 +129,10 @@ def boot(monkeypatch, beh):
     monkeypatch.setattr("google.genai.Client", FakeClient)
     monkeypatch.setenv("GEMINI_API_KEY", "k")
     monkeypatch.setenv("GEMINI_MODELS", "m1,m2")
+    monkeypatch.setenv("AI_FALLBACK_PROVIDER", "none")
+    from briefready.ai import client as ai_client
+    with ai_client._failure_guard:
+        ai_client._recent_failures.clear()
     import streamlit as st
     st.cache_data.clear(); st.cache_resource.clear()
     at = AppTest.from_file(APP, default_timeout=90).run()
@@ -193,10 +197,12 @@ def test_rate_limit_moves_on_then_gives_up_quickly(monkeypatch):
     class Quota(Exception):
         code = 429
     def boom(model):
-        raise Quota("RESOURCE_EXHAUSTED")
+        error = Quota("RESOURCE_EXHAUSTED per minute")
+        error.response = pytypes.SimpleNamespace(headers={"Retry-After": "0"})
+        raise error
     beh = Behaviour(boom)
     at = go(boot(monkeypatch, beh))
-    assert beh.calls == ["m1", "m2"]            # one attempt per model, no sleeping retries
+    assert beh.calls == ["m1", "m1", "m2", "m2"]  # bounded retries then next model
     assert any("rate-limited" in e.value for e in at.error)
     assert at.session_state["raw_request_input"] == REQUEST
     assert any(b.label == "Open analyzed example" for b in at.button)
@@ -237,4 +243,4 @@ def test_timestamps_carry_a_timezone(monkeypatch):
 def test_privacy_notice_is_visible(monkeypatch):
     at = boot(monkeypatch, Behaviour())
     at = click(at, "Analyze Request")
-    assert any("sent to Google's Gemini API" in c.value for c in at.caption)
+    assert any("sent to Google Gemini" in c.value for c in at.caption)

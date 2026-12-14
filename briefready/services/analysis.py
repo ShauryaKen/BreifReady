@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from briefready.ai.client import call_gemini_structured
+from briefready.ai.client import call_structured
 from briefready.ai.prompts import initial_request_prompt
 from briefready.domain.requirements import InitialBriefResponse
 from briefready.domain.scope import filter_explicit_client_inputs, is_intake_invitation
@@ -24,7 +24,7 @@ class InitialAnalysisDependencies:
 
 def run_initial_analysis(request_text: str, state, deps: InitialAnalysisDependencies):
     prompt = initial_request_prompt(request_text)
-    res = call_gemini_structured(prompt, InitialBriefResponse)
+    res = call_structured(prompt, InitialBriefResponse)
     ts = deps.now_ts()
     original_request_record = {
         "id": "original",

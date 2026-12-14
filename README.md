@@ -12,6 +12,8 @@ git clone <your-repo-url> && cd <repo>
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 export GEMINI_API_KEY="your-key"                        # or put it in .streamlit/secrets.toml
+# Optional: enables OpenAI fallback after eligible Gemini failures.
+export OPENAI_API_KEY="your-openai-key"
 streamlit run app.py
 ```
 
@@ -22,6 +24,11 @@ The `app.py` entry point starts the UI in `briefready/ui/app.py`. The historical
 
 ```toml
 GEMINI_API_KEY = "your-key"
+# Optional provider fallback. Gemini remains primary by default.
+OPENAI_API_KEY = "your-openai-key"
+AI_PRIMARY_PROVIDER = "gemini"
+AI_FALLBACK_PROVIDER = "openai"  # use "none" to disable fallback
+OPENAI_MODEL = "gpt-4o-mini"
 # optional
 GEMINI_MODELS = "gemini-3.6-flash,gemini-3.5-flash"   # comma-separated, priority order
 GEMINI_TEMPERATURE = "0.2"                             # empty string = model default
@@ -59,7 +66,8 @@ The model proposes; plain Python verifies (`briefready_core.py`):
 app.py                         Streamlit entry point
 main.py                        Compatibility launcher
 briefready/
-  ai/client.py                 Gemini configuration, caching, retries, validation
+  ai/client.py                 Provider selection, caching, retries, key-safe errors
+  ai/providers.py              Shared provider interface; Gemini/OpenAI adapters
   ai/prompts.py                Initial request prompt construction
   domain/requirements.py       Pydantic schemas and deterministic requirement rules
   domain/evidence.py           Quote verification and evidence attribution
@@ -87,17 +95,23 @@ The original PDF/DOCX generator remains the single export implementation.
 
 ## Environment and configuration
 
-Use Python 3.11 or newer, then install the pinned-by-range dependencies from
-`requirements.txt` in a virtual environment. Set `GEMINI_API_KEY` as an
-environment variable or in `.streamlit/secrets.toml`; optional model, temperature,
-and timezone settings are listed in the example above. Keep the secrets file out
-of version control.
+Use Python 3.11 or newer, then install the dependencies from `requirements.txt` in a
+virtual environment. Set `GEMINI_API_KEY` as an environment variable or in
+`.streamlit/secrets.toml`. Gemini is the default primary. Set `OPENAI_API_KEY` to
+enable the optional fallback; the OpenAI SDK is installed with requirements, but no
+OpenAI key is required for Gemini-only use. `AI_PRIMARY_PROVIDER`,
+`AI_FALLBACK_PROVIDER`, and `OPENAI_MODEL` are configurable as shown above. For
+Streamlit Community Cloud, configure each needed key in that app's Secrets settings;
+local secrets do not transfer to the deployment. Never commit the secrets file.
 
 ## Reliability
 
-Per-request timeout, 60 s total budget per action, fast failure on bad keys, rate-limit
-aware model fallback, max 3 concurrent AI calls, identical requests cached for an hour,
-friendly error messages, size limits (15 MB per file, 80 PDF pages, 120k characters).
+Per-request timeout, 60 s total budget across providers, Gemini-first optional OpenAI
+fallback, Retry-After-aware bounded retries, fast failure on authentication/billing/
+invalid-request errors, per-request single-flight deduplication, successful identical
+requests cached for an hour, and a brief failure cooldown to avoid duplicate sends.
+Provider errors never include API key values. Upload limits are 15 MB per file, 80 PDF
+pages, and 120,000 combined extracted characters.
 
 ## Tests
 
@@ -105,9 +119,10 @@ friendly error messages, size limits (15 MB per file, 80 PDF pages, 120k charact
 python -m pytest -q
 ```
 
-The suite uses a **fake Gemini client** (no network, no key). It covers the deterministic
-rules, every file parser, the change-request approval flow, the PDF/DOCX export, reopen/override,
-refresh-restore and failure handling. It does not test real model quality.
+The suite uses **mocked provider clients** (no network or API key). It covers provider
+selection/fallback and failure handling, deterministic rules, parsers, scope approvals,
+exports, refresh/restore, and UI actions. It does not test real model quality or live
+provider quota.
 
 ## Known limitations
 

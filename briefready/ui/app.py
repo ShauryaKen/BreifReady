@@ -9,9 +9,7 @@ import streamlit as st
 from briefready_core import (
     MEASURABLE_METRIC_RE,
     VAGUE_UX_TERMS_RE,
-    LLMError,
     build_followup_message,
-    classify_llm_error,
     md_escape,
     now_ts as _core_now_ts,
     wrap_untrusted,
@@ -101,11 +99,7 @@ from briefready.infrastructure.workspace import (
     try_restore_workspace as _try_restore_workspace,
 )
 from briefready.ai.client import (
-    call_gemini_structured,
-    friendly_error,
-    get_api_key,
-    get_model_list,
-    get_setting,
+    call_structured,
 )
 
 # ---------------------------------------------------------------------------
@@ -1313,7 +1307,7 @@ Previous Client Replies:
 Current Open Pending, Unclear & Missing Items Caught by the App:
 {json.dumps(open_problems_payload, indent=2)}
 """
-    res = call_gemini_structured(prompt, SimulatedSampleReplyResponse)
+    res = call_structured(prompt, SimulatedSampleReplyResponse)
     return res.simulated_reply
 
 
@@ -1931,7 +1925,8 @@ else:
             "This is the baseline. Later replies are analyzed against it and should not silently rewrite it."
         )
         st.caption(
-            "Privacy: the text and files you add are sent to Google's Gemini API for analysis. "
+            "Privacy: the text and files you add are sent to Google Gemini for analysis. "
+            "If OpenAI is configured as fallback, eligible Gemini failures may send the same content to OpenAI. "
             "Do not add confidential, NDA-covered or personal data you are not allowed to share. "
             "Your workspace autosaves on this server for 6 hours so a page refresh keeps your work; "
             "Reset workspace deletes it."

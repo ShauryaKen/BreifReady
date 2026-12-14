@@ -71,6 +71,7 @@ def start(monkeypatch):
     FakeClient.models = models
     monkeypatch.setattr("google.genai.Client", FakeClient)
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("AI_FALLBACK_PROVIDER", "none")
     import streamlit as st
     st.cache_data.clear(); st.cache_resource.clear()
     at = AppTest.from_file(APP, default_timeout=90).run()
