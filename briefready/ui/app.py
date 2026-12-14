@@ -589,6 +589,7 @@ def init_state():
         "original_request_record": None,
         "reply_records": [],
         "clear_reply_next_run": False,
+        "upload_epoch": 0,
         "project_summary": "",
         "brief_items": [],
         "deliverables": [],
@@ -1560,6 +1561,11 @@ def reset_workspace():
     st.session_state.brief_items = []
     st.session_state.deliverables = []
     st.session_state.client_inputs = []
+    st.session_state.client_dependencies = []
+    st.session_state.followup_autogen = ""
+    st.session_state.sow_autogen = ""
+    st.session_state.clear_reply_next_run = False
+    st.session_state.upload_epoch = st.session_state.get("upload_epoch", 0) + 1
     st.session_state.next_id = 1
     st.session_state.scope_impact_proposals = []
     st.session_state.scope_impact_summary = ""
@@ -1900,7 +1906,7 @@ else:
                 )
             elif open_problems:
                 st.info(
-                    "Resolve the open questions and dependencies in Requirements, then send the generated follow-up to the client."
+                    "Select the requirement questions and Brief Completeness gaps in Requirements, then draft the client follow-up."
                 )
             else:
                 st.success(
@@ -1937,7 +1943,7 @@ else:
                 "Add supporting files",
                 type=["pdf", "docx", "xlsx", "xlsm", "csv", "eml", "txt", "vtt", "srt"],
                 accept_multiple_files=True,
-                key="initial_source_uploads",
+                key=f"initial_source_uploads_{st.session_state.upload_epoch}",
                 help="Supported: PDF, DOCX, XLSX, XLSM, CSV, EML, TXT, VTT, SRT. Scanned PDFs require OCR, which is not enabled.",
             )
             c1, c2 = st.columns(2)
@@ -1998,7 +2004,7 @@ else:
                 "Or attach reply documents",
                 type=["pdf", "docx", "xlsx", "xlsm", "csv", "eml", "txt", "vtt", "srt"],
                 accept_multiple_files=True,
-                key="reply_source_uploads",
+                key=f"reply_source_uploads_{st.session_state.upload_epoch}",
             )
             x1, x2 = st.columns(2)
             sample_label = (

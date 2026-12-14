@@ -98,3 +98,18 @@ def test_approval_moves_change_into_sow_and_revoke_removes_it(monkeypatch):
     at.button(key=f"revoke_change_{pid}").click(); at.run()
     at = base.click(at, "Generate / Refresh SOW")
     assert "SMS notifications" not in at.session_state["sow_input"].split("## 4.")[1].split("## 5.")[0]
+
+
+def test_reject_proposed_change_records_decision(monkeypatch):
+    at = run_reply(monkeypatch)
+    proposal = at.session_state["scope_impact_proposals"][0]
+    at.button(key=f"reject_change_{proposal['proposal_id']}").click()
+    at.run()
+
+    assert not at.exception, at.exception
+    assert at.session_state["scope_impact_proposals"][0]["approval_status"] == "Rejected"
+    assert any(
+        decision["proposal_id"] == proposal["proposal_id"]
+        and decision["decision"] == "Rejected"
+        for decision in at.session_state["approval_decisions"]
+    )

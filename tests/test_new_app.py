@@ -51,6 +51,8 @@ class FakeModels:
             body = initial_payload()
         elif schema == "ScopeImpactAnalysis":
             body = {"overall_summary": "none", "proposals": []}
+        elif schema == "SimulatedSampleReplyResponse":
+            body = {"simulated_reply": "The requested project details remain unchanged."}
         else:
             raise RuntimeError(f"unexpected schema in test: {schema!r}")
         return pytypes.SimpleNamespace(text=json.dumps(body))
@@ -108,6 +110,98 @@ def test_load_sample_project_selects_request_tab(monkeypatch):
     assert not at.exception, at.exception
     assert at.session_state["workspace_tabs"] == ":material/folder_open: Documents & Request"
     assert at.session_state["raw_request_input"]
+
+
+def test_home_navigation_and_example_buttons(monkeypatch):
+    at, _ = start(monkeypatch)
+    at = click(at, "Analyze a Request")
+    assert at.session_state["active_view"] == "analyze"
+    at = click(at, "Example Brief")
+    assert at.session_state["active_view"] == "example"
+    at = click(at, "Home")
+    assert at.session_state["active_view"] == "home"
+    at = click(at, "Explore Example Brief")
+    assert at.session_state["active_view"] == "example"
+    assert not at.exception, at.exception
+
+
+def test_load_sample_request_and_client_reply_buttons(monkeypatch):
+    at, _ = start(monkeypatch)
+    at = click(at, "Analyze Request")
+    at = click(at, "Load sample request")
+    assert at.session_state["raw_request_input"]
+    assert at.session_state["workspace_tabs"] == ":material/folder_open: Documents & Request"
+
+    at, _ = analyzed(monkeypatch)
+    at = click(at, "Load sample client reply")
+    assert at.session_state["reply_text_input"]
+    assert not at.exception, at.exception
+
+
+def test_generate_another_sample_reply_button(monkeypatch):
+    at, _ = analyzed(monkeypatch)
+    at = click(at, "Load sample client reply")
+    at.session_state["reply_records"] = [
+        {
+            "id": "reply_1",
+            "label": "Client Reply #1",
+            "timestamp": "2026-01-01 10:00 IST",
+            "content": "The client clarified the project details.",
+        }
+    ]
+    at.run()
+    at = click(at, "Generate another sample reply")
+
+    assert at.session_state["reply_text_input"] == "The requested project details remain unchanged."
+    assert not at.exception, at.exception
+
+
+def test_reset_workspace_clears_project_state_and_uploads(monkeypatch):
+    at, _ = analyzed(monkeypatch)
+    at.session_state["client_dependencies"] = [{"title": "Stale credential"}]
+    at.session_state["followup_autogen"] = "stale follow-up"
+    at.session_state["sow_autogen"] = "stale SOW"
+    old_upload_epoch = at.session_state["upload_epoch"]
+
+    at = click(at, "Reset workspace")
+
+    assert at.session_state["original_request_record"] is None
+    assert at.session_state["brief_items"] == []
+    assert at.session_state["client_dependencies"] == []
+    assert at.session_state["followup_autogen"] == ""
+    assert at.session_state["sow_autogen"] == ""
+    assert at.session_state["upload_epoch"] == old_upload_epoch + 1
+    assert not at.exception, at.exception
+
+
+def test_refresh_snapshot_button_updates_export(monkeypatch):
+    at, _ = analyzed(monkeypatch)
+    at = click(at, "Refresh snapshot")
+    snapshot = json.loads(at.session_state["json_snapshot_text"])
+    assert snapshot["brief_items"]
+    assert any(
+        button.proto.label == "Download JSON snapshot"
+        for button in at.get("download_button")
+    )
+
+
+def test_json_snapshot_loader_restore_and_cancel_buttons(monkeypatch):
+    at, _ = analyzed(monkeypatch)
+    snapshot = at.session_state["json_snapshot_text"]
+
+    at = click(at, "Load JSON snapshot")
+    paste_box = next(box for box in at.text_area if box.label == "Paste JSON snapshot:")
+    paste_box.input(snapshot)
+    at.run()
+    at = click(at, "Restore Workspace from JSON")
+    assert not at.exception, at.exception
+    assert at.session_state["original_request_record"]["content"]
+    assert at.session_state["brief_items"]
+
+    at = click(at, "Load JSON snapshot")
+    at = click(at, "Cancel")
+    assert not at.exception, at.exception
+    assert at.session_state["brief_items"]
 
 
 def test_sow_has_exclusions_signoff_and_no_stale_deliverables(monkeypatch):
