@@ -1926,7 +1926,8 @@ else:
         )
         st.caption(
             "Privacy: the text and files you add are sent to Google Gemini for analysis. "
-            "If OpenAI is configured as fallback, eligible Gemini failures may send the same content to OpenAI. "
+            "If GEMINI_API_KEY_2 is configured, failures may retry with that separate Google account. "
+            "OpenAI is used only when explicitly configured as the fallback. "
             "Do not add confidential, NDA-covered or personal data you are not allowed to share. "
             "Your workspace autosaves on this server for 6 hours so a page refresh keeps your work; "
             "Reset workspace deletes it."

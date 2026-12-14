@@ -78,6 +78,54 @@ def test_transient_gemini_failure_falls_back_to_openai_same_schema():
     assert gemini.calls == openai.calls == 1
 
 
+@pytest.mark.parametrize("category", ["authentication", "quota", "billing", "transient", "ambiguous"])
+def test_gemini_failure_uses_distinct_backup_key(category):
+    primary = FakeProvider(
+        "gemini", [ProviderFailure("gemini", category, "Gemini primary account failed.")]
+    )
+    primary.cache_identity = "gemini-account-one"
+    backup = FakeProvider("gemini", [result("backup account succeeded")])
+    backup.cache_identity = "gemini-account-two"
+
+    value = ai_client.call_structured(
+        f"gemini backup {category}", ResultSchema, [primary, backup], f"gemini-backup-{category}"
+    )
+
+    assert value == result("backup account succeeded")
+    assert primary.calls == backup.calls == 1
+
+
+def test_invalid_gemini_request_does_not_use_backup_key():
+    primary = FakeProvider(
+        "gemini", [ProviderFailure("gemini", "invalid_request", "Gemini rejected the request safely.")]
+    )
+    primary.cache_identity = "gemini-account-one"
+    backup = FakeProvider("gemini", [result("must not be called")])
+    backup.cache_identity = "gemini-account-two"
+
+    with pytest.raises(LLMError):
+        ai_client.call_structured("invalid request", ResultSchema, [primary, backup], "invalid-gemini-request")
+    assert primary.calls == 1
+    assert backup.calls == 0
+
+
+def test_configured_second_gemini_key_is_default_and_openai_is_not_selected(monkeypatch):
+    settings = {
+        "GEMINI_API_KEY": "primary-test-secret",
+        "GEMINI_API_KEY_2": "backup-test-secret",
+        "OPENAI_API_KEY": "openai-test-secret",
+    }
+    monkeypatch.setattr(ai_client, "get_setting", lambda name, default="": settings.get(name, default))
+    monkeypatch.setattr(ai_client, "_get_gemini_client", lambda fingerprint, key: object())
+    monkeypatch.setattr(ai_client, "_get_openai_client", lambda fingerprint, key: object())
+
+    providers, _ = ai_client._configured_provider_chain()
+
+    assert [provider.name for provider in providers] == ["gemini", "gemini"]
+    assert [provider.display_name for provider in providers] == ["Gemini primary key", "Gemini backup key"]
+    assert all(provider.cache_identity.find("openai") == -1 for provider in providers)
+
+
 def test_both_provider_failures_name_providers_without_secrets():
     gemini = FakeProvider(
         "gemini", [ProviderFailure("gemini", "transient", "Gemini temporarily unavailable.")]

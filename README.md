@@ -12,8 +12,6 @@ git clone <your-repo-url> && cd <repo>
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 export GEMINI_API_KEY="your-key"                        # or put it in .streamlit/secrets.toml
-# Optional: enables OpenAI fallback after eligible Gemini failures.
-export OPENAI_API_KEY="your-openai-key"
 streamlit run app.py
 ```
 
@@ -24,10 +22,13 @@ The `app.py` entry point starts the UI in `briefready/ui/app.py`. The historical
 
 ```toml
 GEMINI_API_KEY = "your-key"
-# Optional provider fallback. Gemini remains primary by default.
-OPENAI_API_KEY = "your-openai-key"
+# Optional backup account; attempted after eligible failures from the first key.
+GEMINI_API_KEY_2 = "your-second-gemini-key"
 AI_PRIMARY_PROVIDER = "gemini"
-AI_FALLBACK_PROVIDER = "openai"  # use "none" to disable fallback
+# Defaults to Gemini key failover. OpenAI is only used if explicitly selected.
+AI_FALLBACK_PROVIDER = "gemini"  # use "openai" or "none" to override
+# Optional, only needed when opting into OpenAI fallback:
+# OPENAI_API_KEY = "your-openai-key"
 OPENAI_MODEL = "gpt-4o-mini"
 # optional
 GEMINI_MODELS = "gemini-3.6-flash,gemini-3.5-flash"   # comma-separated, priority order
@@ -97,21 +98,25 @@ The original PDF/DOCX generator remains the single export implementation.
 
 Use Python 3.11 or newer, then install the dependencies from `requirements.txt` in a
 virtual environment. Set `GEMINI_API_KEY` as an environment variable or in
-`.streamlit/secrets.toml`. Gemini is the default primary. Set `OPENAI_API_KEY` to
-enable the optional fallback; the OpenAI SDK is installed with requirements, but no
-OpenAI key is required for Gemini-only use. `AI_PRIMARY_PROVIDER`,
-`AI_FALLBACK_PROVIDER`, and `OPENAI_MODEL` are configurable as shown above. For
-Streamlit Community Cloud, configure each needed key in that app's Secrets settings;
-local secrets do not transfer to the deployment. Never commit the secrets file.
+`.streamlit/secrets.toml`. Gemini is the default primary. To fail over to a second
+Google account, add `GEMINI_API_KEY_2`; the app uses it automatically and does not
+need an OpenAI key. `GEMINI_FALLBACK_API_KEY` is also accepted as an alternate name.
+OpenAI is opt-in: set `AI_FALLBACK_PROVIDER = "openai"` and `OPENAI_API_KEY` only if
+you want to use it. `AI_PRIMARY_PROVIDER`, `AI_FALLBACK_PROVIDER`, and `OPENAI_MODEL`
+are configurable as shown above. For Streamlit Community Cloud, configure each needed
+key in that app's Secrets settings; local secrets do not transfer to the deployment.
+Never commit the secrets file.
 
 ## Reliability
 
-Per-request timeout, 60 s total budget across providers, Gemini-first optional OpenAI
-fallback, Retry-After-aware bounded retries, fast failure on authentication/billing/
-invalid-request errors, per-request single-flight deduplication, successful identical
-requests cached for an hour, and a brief failure cooldown to avoid duplicate sends.
-Provider errors never include API key values. Upload limits are 15 MB per file, 80 PDF
-pages, and 120,000 combined extracted characters.
+Per-request timeout, 60 s total budget across providers, Gemini-first fallback to a
+second configured Gemini key, optional OpenAI fallback, Retry-After-aware bounded
+retries, fast failure on invalid requests, per-request single-flight deduplication,
+successful identical requests cached for an hour, and a brief failure cooldown to
+avoid duplicate sends. Separate Gemini keys may fail over on authentication or quota
+errors because they belong to separate accounts. Provider errors never include API
+key values. Upload limits are 15 MB per file, 80 PDF pages, and 120,000 combined
+extracted characters.
 
 ## Tests
 
