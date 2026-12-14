@@ -8,6 +8,7 @@ from briefready.domain.scope import (
 )
 from briefready.services.reply_analysis import _split_backend_optimization_proposal
 from briefready.services.completeness import completeness_followup_items
+from briefready.services.completeness import assess_project_brief_completeness
 
 
 def test_intake_invitation_is_not_a_specific_input_or_requirement():
@@ -95,6 +96,43 @@ def test_brief_completeness_gaps_become_followup_candidates():
     assert [item["status"] for item in items] == ["Missing", "Pending", "Unclear"]
     assert "budget range" in items[0]["question"]
     assert "When can you share" in items[1]["question"]
+
+
+def test_brief_completeness_updates_from_reply_deliverables_content_and_acceptance():
+    original = {
+        "label": "Original Client Request",
+        "content": "Key Deliverables: High-fidelity Figma mockups and an interactive prototype. Budget: $1,200 fixed.",
+    }
+    reply = {
+        "label": "Client Reply #1",
+        "content": """Our product marketing manager will supply all finalized microcopy, pricing tier descriptions, and trust-badge text in a Notion doc tomorrow.
+
+Deliverables & Handover:
+One organized Figma file separated into design tokens, desktop screens, and mobile screens.
+A clickable Figma prototype linking the full flow.
+Exportable SVG icons and a brief walkthrough for the development team.
+
+Acceptance Criteria & Sign-off: Completion requires:
+Full responsive parity at 1440px desktop and 375px mobile without horizontal overflow.
+All interactive states designed, including validation errors.
+WCAG AA color contrast compliance.
+Sign-off happens once the engineer confirms the file is dev-ready and I approve the final prototype.""",
+    }
+
+    records = assess_project_brief_completeness(original, [reply])
+    statuses = {record["name"]: record["status"] for record in records}
+    sources = {record["name"]: record["source"] for record in records}
+
+    assert statuses["Deliverables"] == "Specified"
+    assert sources["Deliverables"] == "Client Reply #1"
+    assert statuses["Content"] == "Client dependency"
+    assert statuses["Definition of Done"] == "Specified"
+    assert statuses["Budget"] == "Specified"  # Retained from original source.
+
+    followups = completeness_followup_items(records)
+    assert "Deliverables" not in {item["title"] for item in followups}
+    assert "Definition of Done" not in {item["title"] for item in followups}
+    assert "Content" in {item["title"] for item in followups}
 
 
 def test_clarification_language_does_not_claim_approval_is_required():

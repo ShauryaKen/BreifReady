@@ -44,7 +44,9 @@ def assess_project_brief_completeness(
             rows.append((label, cleaned, content))
 
     def first_match(patterns, *, source_filter=None, exclude_patterns=()):
-        for label, line, full_text in rows:
+        # Prefer the latest client-authored evidence for each category, while
+        # retaining earlier evidence when newer messages do not address it.
+        for label, line, full_text in reversed(rows):
             if source_filter and not source_filter(label, full_text):
                 continue
             if any(re.search(p, line, re.I) for p in patterns) and not any(
@@ -71,6 +73,8 @@ def assess_project_brief_completeness(
         [
             r"\b(?:must|should|will|would like to|request(?:ed)?)\b.*\b(?:register|log in|view|upload|download|create|submit|review|provide|track|generate|mark|export|support|store|access|manage|implement)\b",
             r"\b(?:add|introduce|include|develop|build|deliver)\b.*\b(?:feature|module|system|platform|tracking|notifications?|export|attendance|submission)\b",
+            r"\b(?:key )?deliverables?\s*:\s*\S",
+            r"\b(?:mockups?|prototypes?|design tokens|wireframes?|figma file|svg icons?|loom walkthrough|handover package)\b",
         ]
     )
     results.append(
@@ -87,37 +91,36 @@ def assess_project_brief_completeness(
     # Content: distinguish actual content requirements from a generic background
     # sentence. Promised source materials are evidence of an input, not proof that
     # a complete content inventory, structure, and migration plan exists.
-    content_hit = first_match(
-        [
-            r"\b(?:lecture notes|PDF study materials|existing course materials|course content|learning materials)\b",
-        ]
-    ) or first_match(
-        [
-            r"\b(?:course materials|study materials|assignment content)\b",
-        ]
+    content_terms = (
+        r"(?:lecture notes|PDF study materials|existing course materials|course content|learning materials|"
+        r"microcopy|(?:product|pricing|tier|service) descriptions?|trust[- ]badge text|"
+        r"website copy|interface copy|marketing copy|content inventory|content migration|"
+        r"images?|photography|illustrations?|written content|copywriting)"
     )
     content_dependency = first_match(
         [
-            r"\b(?:will|shall|provide|supply|share)\b.*\b(?:course materials|learning materials|content|documents|materials)\b",
-            r"\b(?:course materials|learning materials|content|documents|materials)\b.*\b(?:will be provided|to be supplied|provided by the client)\b",
+            rf"\b(?:will|shall|can)\b.*\b(?:supply|provide|share|send|deliver|upload)\b.*\b{content_terms}\b",
+            rf"\b(?:supply|provide|share|send|deliver|upload)\b.*\b{content_terms}\b.*\b(?:by|from|via|in a)\b",
+            rf"\b{content_terms}\b.*\b(?:will be provided|to be supplied|provided by the client)\b",
         ]
     )
-    if content_hit:
-        results.append(
-            result(
-                "Content",
-                "Partially specified",
-                content_hit,
-                "Some content types/materials are identified, but the content inventory, structure, volume, formats, and migration responsibilities are not fully defined. Client-provided materials are still inputs, not evidence that they have been delivered.",
-            )
-        )
-    elif content_dependency:
+    content_hit = first_match([rf"\b{content_terms}\b"])
+    if content_dependency:
         results.append(
             result(
                 "Content",
                 "Client dependency",
                 content_dependency,
                 "The client has committed to supplying content/materials, but the required inventory and actual delivery are not established.",
+            )
+        )
+    elif content_hit:
+        results.append(
+            result(
+                "Content",
+                "Partially specified",
+                content_hit,
+                "Some content types/materials are identified, but the content inventory, structure, volume, formats, and migration responsibilities are not fully defined. Client-provided materials are still inputs, not evidence that they have been delivered.",
             )
         )
     else:
@@ -194,8 +197,8 @@ def assess_project_brief_completeness(
     # acceptance criteria. Require measurable tests/outcomes and sign-off language.
     dod_hit = first_match(
         [
-            r"\b(?:acceptance criteria|acceptance tests|definition of done|success criteria|completion criteria|sign[- ]off conditions|go[- ]live criteria|measurable completion)\b",
-            r"\b(?:must achieve|at least|no more than|within \d+|less than \d+|uptime of \d+|response time of \d+)\b",
+            r"\b(?:acceptance criteria|acceptance tests|definition of done|success criteria|completion criteria|sign[- ]off conditions|sign[- ]off happens|go[- ]live criteria|measurable completion|completion requires)\b",
+            r"\b(?:must achieve|at least|no more than|within \d+|less than \d+|uptime of \d+|response time of \d+|\d{2,4}\s?px|WCAG\s+AA)\b",
         ]
     )
     results.append(
