@@ -60,21 +60,30 @@ app.py                         Streamlit entry point
 main.py                        Compatibility launcher
 briefready/
   ai/client.py                 Gemini configuration, caching, retries, validation
-  domain/requirements.py       Pydantic request, reply, and change schemas
+  ai/prompts.py                Initial request prompt construction
+  domain/requirements.py       Pydantic schemas and deterministic requirement rules
+  domain/evidence.py           Quote verification and evidence attribution
+  domain/scope.py              Scope matching and approval language rules
+  services/analysis.py         Initial request analysis
+  services/reply_analysis.py   Reply analysis and scope proposal workflow
+  services/completeness.py     Evidence-based brief completeness audit
+  services/sow.py              Confirmed baseline and approved-change SOW
+  services/scope.py            Approval-gated scope state rebuilding
+  services/snapshots.py        Snapshot serialization and restoration
   ingestion/parsers.py         File parsing and source location attribution
-  infrastructure/workspace.py Workspace autosave, cleanup, and restoration
-  ui/app.py                    Streamlit workflow and presentation
+  infrastructure/workspace.py Autosave, cleanup, and browser restoration
+  ui/app.py                    Streamlit app entry and workflow routing
+  ui/requirements.py           Requirement board and completeness components
+  ui/exports.py                Export download controls
 briefready_core.py             Deterministic guardrails and snapshot primitives
 briefready_export.py           Markdown, PDF, and DOCX generation
 ```
 
 The AI client does not render UI, parsers retain evidence locations, and the
-domain schema and workspace persistence modules contain no Streamlit rendering.
-Deterministic verification continues to use `briefready_core.py` as the shared rules foundation. The UI
-workflow still coordinates several stateful business operations; moving those
-into independent services is the next architectural step, since they currently
-depend on Streamlit session state and must preserve its approval and snapshot
-behavior.
+domain and service modules contain no Streamlit rendering. Stateful workflows
+receive workspace state and explicit callbacks from the UI boundary. Deterministic
+verification continues to use `briefready_core.py` as the shared rules foundation.
+The original PDF/DOCX generator remains the single export implementation.
 
 ## Environment and configuration
 

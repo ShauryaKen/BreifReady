@@ -1,7 +1,14 @@
 """Validated request, reply, and scope change schemas."""
+import re
 from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
+
+from briefready_core import MEASURABLE_METRIC_RE, VAGUE_UX_TERMS_RE
+from briefready.domain.evidence import (
+    apply_deterministic_guardrails,
+    verify_verbatim_quote,
+)
 
 StatusType = Literal["Confirmed", "Pending", "Unclear", "Missing"]
 
@@ -237,4 +244,156 @@ class ScopeImpactAnalysis(BaseModel):
     proposals: list[ScopeImpactProposal]
     no_change_note: Optional[str] = None
 
+
+
+
+def decompose_compound_item(
+    base_item: dict,
+    sub_specs: list[SubRequirementSpec],
+    source_text: str,
+    source_label: str,
+    source_id: str,
+    ts: str,
+) -> list[dict]:
+    if base_item.get("is_future_possibility"):
+        return [base_item]
+
+    if len(sub_specs) >= 2:
+        has_concrete = any(
+            s.is_measurable_or_concrete and not s.is_missing_detail for s in sub_specs
+        )
+        has_non_concrete = any(
+            (not s.is_measurable_or_concrete) or s.is_missing_detail for s in sub_specs
+        )
+        if has_concrete and has_non_concrete:
+            atomic_items = []
+            for idx, sub in enumerate(sub_specs):
+                quote_verified, clean_q = verify_verbatim_quote(
+                    sub.quote,
+                    source_text,
+                )
+                if sub.is_missing_detail or not clean_q:
+                    sub_status: StatusType = "Missing"
+                elif quote_verified and sub.is_measurable_or_concrete:
+                    sub_status = "Confirmed"
+                else:
+                    sub_status = "Unclear"
+
+                child = {
+                    "id": base_item["id"] if idx == 0 else -1,
+                    "title": sub.label,
+                    "status": sub_status,
+                    "access_stage": "not_applicable",
+                    "quote": clean_q,
+                    "quote_source_id": source_id,
+                    "initial_quote": base_item.get("initial_quote", clean_q),
+                    "initial_quote_source_id": base_item.get(
+                        "initial_quote_source_id",
+                        source_id,
+                    ),
+                    "initial_quote_verified": base_item.get(
+                        "initial_quote_verified",
+                        base_item.get("quote_verified", True),
+                    ),
+                    "quote_verified": quote_verified,
+                    "reason": sub.reason,
+                    "question": None
+                    if sub_status == "Confirmed"
+                    else (
+                        sub.question
+                        or f"Could you clarify the specific acceptance criteria for '{sub.label}'?"
+                    ),
+                    "is_future_possibility": False,
+                    "resolution": f"Decomposed from '{base_item['title']}' in {source_label}."
+                    if source_label != "Original Client Request"
+                    else "",
+                    "resolution_source": source_label
+                    if source_label != "Original Client Request"
+                    else "",
+                    "resolution_quote": clean_q
+                    if source_label != "Original Client Request"
+                    else "",
+                    "history": list(base_item["history"])
+                    + [
+                        f"[{ts}] Decomposed atomic sub-requirement '{sub.label}' as {sub_status} ({source_label})."
+                    ],
+                }
+                atomic_items.append(apply_deterministic_guardrails(child, source_text))
+            return atomic_items
+
+    q_text = base_item.get("quote", "")
+    if (
+        base_item["status"] == "Confirmed"
+        and MEASURABLE_METRIC_RE.search(q_text)
+        and VAGUE_UX_TERMS_RE.search(q_text)
+    ):
+        vague_matches = sorted(
+            {m.group(0).lower() for m in VAGUE_UX_TERMS_RE.finditer(q_text)}
+        )
+        vague_label = ", ".join(vague_matches)
+        ux_item = {
+            "id": -1,
+            "title": f"UX Expectation ({vague_label})",
+            "status": "Unclear",
+            "access_stage": "not_applicable",
+            "quote": q_text,
+            "quote_source_id": source_id,
+            "initial_quote": base_item.get("initial_quote", q_text),
+            "initial_quote_source_id": base_item.get(
+                "initial_quote_source_id",
+                source_id,
+            ),
+            "initial_quote_verified": base_item.get(
+                "initial_quote_verified",
+                base_item.get("quote_verified", True),
+            ),
+            "quote_verified": base_item.get("quote_verified", True),
+            "reason": (
+                f"Subjective usability descriptor(s) ({vague_label}) lack measurable acceptance criteria "
+                f"and were split from measurable performance targets."
+            ),
+            "question": f"What specific criteria or benchmarks define '{vague_label}' for you?",
+            "is_future_possibility": False,
+            "resolution": f"Split from '{base_item['title']}' in {source_label}.",
+            "resolution_source": source_label,
+            "resolution_quote": q_text,
+            "history": [
+                f"[{ts}] [Auto-Audit] Split vague UX expectation ({vague_label}) as Unclear from measurable target in '{base_item['title']}'."
+            ],
+        }
+        base_item["history"].append(
+            f"[{ts}] [Auto-Audit] Retained measurable target as Confirmed; split vague UX ({vague_label}) into separate Unclear item."
+        )
+        return [base_item, ux_item]
+
+    return [base_item]
+
+
+def recompute_project_summary(model_summary: str, items: list[dict]) -> str:
+    """Build status counts only from the final classified requirement records."""
+    base = (model_summary or "").strip()
+    # Older snapshots may contain literal backslash-n sequences from generated text.
+    base = base.replace("\\n", "\n")
+    active = [it for it in items if not it.get("is_future_possibility")]
+    counts = {
+        status: sum(1 for it in active if it.get("status") == status)
+        for status in ("Confirmed", "Pending", "Unclear", "Missing")
+    }
+    future_count = sum(1 for it in items if it.get("is_future_possibility"))
+    status_line = " | ".join(f"{name}: {count}" for name, count in counts.items())
+    status_line += f" | Future / Conditional: {future_count}"
+    # Strip stale generated status/schedule sections before rebuilding the summary.
+    base = re.split(r"\n\s*\*\*Requirement status:\*\*", base, maxsplit=1, flags=re.I)[
+        0
+    ]
+    base = re.split(
+        r"\n\s*Change requests awaiting approval:", base, maxsplit=1, flags=re.I
+    )[0]
+    base = re.split(r"\n\s*Approved schedule change:", base, maxsplit=1, flags=re.I)[0]
+    base = base.strip()
+    return (
+        f"{base}\n\n**Requirement status:** {status_line}"
+        if base
+        else f"**Requirement status:** {status_line}"
+    )
 
