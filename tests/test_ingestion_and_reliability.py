@@ -10,7 +10,7 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 import briefready_export as ex
-from briefready_core import FOLLOWUP_DRAFT_PROMPT
+from briefready.services.followup import FOLLOWUP_DRAFT_PROMPT
 
 HERE = os.path.dirname(__file__)
 APP = os.path.join(HERE, "../main.py")

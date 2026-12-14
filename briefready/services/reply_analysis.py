@@ -4,10 +4,11 @@ from typing import Any, Callable
 import json
 import re
 
-from briefready_core import FOLLOWUP_DRAFT_PROMPT, wrap_untrusted
+from briefready_core import wrap_untrusted
 from briefready.ai.client import call_gemini_structured
 from briefready.domain.requirements import ReanalysisResponse, ScopeImpactAnalysis
 from briefready.domain.scope import enforce_pending_proposal_language, is_commercial_term
+from briefready.services.followup import FOLLOWUP_DRAFT_PROMPT
 
 
 @dataclass(frozen=True)

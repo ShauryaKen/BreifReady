@@ -3,13 +3,13 @@ from dataclasses import dataclass
 from typing import Any, Callable
 import re
 
-from briefready_core import FOLLOWUP_DRAFT_PROMPT
 from briefready.domain.requirements import recompute_project_summary
 from briefready.domain.scope import (
     dedupe_client_inputs,
     enforce_pending_proposal_language,
     proposal_matches_item,
 )
+from briefready.services.followup import FOLLOWUP_DRAFT_PROMPT
 
 
 @dataclass(frozen=True)

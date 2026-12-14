@@ -2,11 +2,11 @@
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from briefready_core import FOLLOWUP_DRAFT_PROMPT
 from briefready.ai.client import call_gemini_structured
 from briefready.ai.prompts import initial_request_prompt
 from briefready.domain.requirements import InitialBriefResponse
 from briefready.domain.scope import filter_explicit_client_inputs, is_intake_invitation
+from briefready.services.followup import FOLLOWUP_DRAFT_PROMPT
 
 @dataclass(frozen=True)
 class InitialAnalysisDependencies:

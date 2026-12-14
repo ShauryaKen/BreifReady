@@ -4,7 +4,7 @@ import re
 import types as pytypes
 
 import test_ingestion_and_reliability as base
-from briefready_core import FOLLOWUP_DRAFT_PROMPT
+from briefready.services.followup import FOLLOWUP_DRAFT_PROMPT
 
 ORIGINAL = """Initial Client Brief
 

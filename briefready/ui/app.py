@@ -10,7 +10,6 @@ from briefready_core import (
     MEASURABLE_METRIC_RE,
     VAGUE_UX_TERMS_RE,
     LLMError,
-    FOLLOWUP_DRAFT_PROMPT,
     build_followup_message,
     classify_llm_error,
     md_escape,
@@ -49,6 +48,7 @@ from briefready.services.completeness import (
     assess_project_brief_completeness,
     completeness_followup_items,
 )
+from briefready.services.followup import FOLLOWUP_DRAFT_PROMPT
 from briefready.services.analysis import (
     InitialAnalysisDependencies,
     run_initial_analysis as _run_initial_analysis,
