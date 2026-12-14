@@ -5100,10 +5100,10 @@ def reset_workspace():
 def assess_project_brief_completeness(
     original_record: dict | None, reply_records: list[dict]
 ) -> list[dict]:
-    """Assess six project-planning information areas from client-authored source text.
+    """Audit six planning areas using category-specific evidence, not keyword hits.
 
-    This is deliberately separate from requirement statuses and does not use Gemini.
-    Evidence is shown as a short verbatim sentence from the source that supplied it.
+    The audit reads only client-authored request/reply text. It deliberately does
+    not inspect requirement statuses, approvals, estimates, or generated SOW data.
     """
     sources = []
     if isinstance(original_record, dict) and isinstance(
@@ -5111,109 +5111,245 @@ def assess_project_brief_completeness(
     ):
         sources.append(
             (
-                original_record.get("label", "Original client request"),
+                original_record.get("label", "Original Client Request"),
                 original_record["content"],
             )
         )
     for record in reply_records or []:
         if isinstance(record, dict) and isinstance(record.get("content"), str):
-            sources.append((record.get("label", "Client reply"), record["content"]))
+            sources.append((record.get("label", "Client Reply"), record["content"]))
 
-    definitions = [
-        {
-            "name": "Deliverables",
-            "strong": r"\b(?:deliverables?|outputs?|hand[- ]over|to be delivered|will deliver|provide(?:d)? (?:the )?(?:platform|website|application|system|report|design|documentation))\b",
-            "partial": r"\b(?:build|develop|create|implement|launch|release|platform|website|application|system)\b",
-            "dependency": r"\b(?:will|shall|can) provide\b.{0,70}\b(?:deliverable|specification|document|content|asset|material)\b",
-            "gap": "List the concrete outputs, formats, and what constitutes handover.",
-        },
-        {
-            "name": "Content",
-            "strong": r"\b(?:content inventory|content guidelines|content requirements|course materials|product descriptions|copy deck|content migration|existing content)\b",
-            "partial": r"\b(?:content|materials|documents|course notes|images|text|copy)\b",
-            "dependency": r"\b(?:will|shall|provide|supply|share)\b.{0,70}\b(?:content|materials|documents|course notes|copy|images)\b",
-            "gap": "Identify required content, formats, volume, and who supplies or creates it.",
-        },
-        {
-            "name": "Brand",
-            "strong": r"\b(?:brand guidelines|brand identity|branding guidelines|logo(?:s)?|colour palette|color palette|typography|design system)\b",
-            "partial": r"\b(?:brand|branding|branded|visual identity)\b",
-            "dependency": r"\b(?:will|shall|provide|supply|share)\b.{0,70}\b(?:brand(?:ing)?|logo(?:s)?|style guide|visual identity)\b",
-            "gap": "Provide brand guidelines, logos, colours, typography, and approved assets.",
-        },
-        {
-            "name": "Budget",
-            "strong": r"\b(?:budget|budget range|spend limit|maximum spend|project cost|approved amount|price ceiling)\b",
-            "partial": r"\b(?:cost|pricing|price|financial constraint|funding)\b",
-            "dependency": r"\b(?:budget|cost|price|funding)\b.{0,50}\b(?:to be confirmed|not final|will confirm|pending|later)\b",
-            "gap": "Confirm an approved budget or realistic budget range.",
-        },
-        {
-            "name": "Definition of Done",
-            "strong": r"\b(?:definition of done|acceptance criteria|acceptance tests|success criteria|completion criteria|sign[- ]off criteria|measurable outcomes)\b",
-            "partial": r"\b(?:satisfactory|successful|ready for launch|quality standard|performance target|works as expected)\b",
-            "dependency": r"\b(?:acceptance criteria|success criteria|grading rules|sign[- ]off criteria)\b.{0,60}\b(?:will|later|pending|after|not yet|to be provided)\b",
-            "gap": "Define measurable acceptance criteria, validation responsibilities, and sign-off conditions.",
-        },
-        {
-            "name": "Ownership",
-            "strong": r"\b(?:project owner|product owner|project manager|decision[- ]maker|approval authority|approver|responsible person|project lead|primary contact)\b",
-            "partial": r"\b(?:our team|administration team|academic department|it department|faculty|administrator)\b",
-            "dependency": r"\b(?:will|shall|provide|confirm|share)\b.{0,70}\b(?:owner|approver|decision[- ]maker|responsible person|project lead|primary contact)\b",
-            "gap": "Name the project owner, decision-makers, approvers, and day-to-day contacts.",
-        },
-    ]
+    # Keep source lines intact so the displayed evidence is verbatim. Ignore
+    # headings: a heading such as "Project Brief" is never evidence by itself.
+    rows = []
+    for label, content in sources:
+        for raw_line in content.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            cleaned = re.sub(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)", "", line).strip()
+            cleaned = cleaned.strip("#*_ `")
+            if not cleaned or cleaned.startswith("[") or cleaned.endswith(":"):
+                continue
+            if re.match(
+                r"^(?:project brief|background|functional requirements|technical requirements|client-provided information|additional information|explicit exclusions|client reply)\b",
+                cleaned,
+                re.I,
+            ):
+                continue
+            rows.append((label, cleaned, content))
+
+    def first_match(patterns, *, source_filter=None, exclude_patterns=()):
+        for label, line, full_text in rows:
+            if source_filter and not source_filter(label, full_text):
+                continue
+            if any(re.search(p, line, re.I) for p in patterns) and not any(
+                re.search(p, line, re.I) for p in exclude_patterns
+            ):
+                return label, line
+        return None
+
+    def result(name, status, evidence_hit, detail):
+        return {
+            "name": name,
+            "status": status,
+            "source": evidence_hit[0] if evidence_hit else "",
+            "evidence": evidence_hit[1] if evidence_hit else "",
+            "detail": detail,
+        }
 
     results = []
-    for spec in definitions:
-        hits = []
-        for label, content in sources:
-            for sentence in re.split(r"(?<=[.!?])\s+|\n+", content):
-                sentence = sentence.strip(" \t-*#")
-                if not sentence:
-                    continue
-                if re.search(spec["strong"], sentence, re.IGNORECASE):
-                    hits.append((label, sentence, "strong"))
-                elif re.search(spec["partial"], sentence, re.IGNORECASE):
-                    hits.append((label, sentence, "partial"))
-        dependency_hit = None
-        for label, content in sources:
-            for sentence in re.split(r"(?<=[.!?])\s+|\n+", content):
-                sentence = sentence.strip(" \t-*#")
-                if sentence and re.search(spec["dependency"], sentence, re.IGNORECASE):
-                    dependency_hit = (label, sentence)
-                    break
-            if dependency_hit:
-                break
 
-        if dependency_hit and not any(kind == "strong" for _, _, kind in hits):
-            status = "Client dependency"
-            evidence_source, evidence = dependency_hit
-            detail = "The client indicates this information is expected from them; it is not yet confirmed as supplied."
-        elif any(kind == "strong" for _, _, kind in hits):
-            status = "Specified"
-            evidence_source, evidence, _ = next(
-                hit for hit in hits if hit[2] == "strong"
-            )
-            detail = "The source contains an explicit reference to this planning area. Review the evidence for sufficient detail."
-        elif hits:
-            status = "Partially specified"
-            evidence_source, evidence, _ = hits[0]
-            detail = "The topic is mentioned, but the brief does not clearly define the required details."
-        else:
-            status = "Missing"
-            evidence_source, evidence = "", ""
-            detail = spec["gap"]
-
-        results.append(
-            {
-                "name": spec["name"],
-                "status": status,
-                "source": evidence_source,
-                "evidence": evidence,
-                "detail": detail,
-            }
+    # Deliverables: require concrete output/function statements, not a project
+    # title or generic mention of a platform. The brief's numbered requirements
+    # and explicit requested additions are sufficient evidence.
+    deliverable = first_match(
+        [
+            r"\b(?:must|should|will|would like to|request(?:ed)?)\b.*\b(?:register|log in|view|upload|download|create|submit|review|provide|track|generate|mark|export|support|store|access|manage|implement)\b",
+            r"\b(?:add|introduce|include|develop|build|deliver)\b.*\b(?:feature|module|system|platform|tracking|notifications?|export|attendance|submission)\b",
+        ]
+    )
+    results.append(
+        result(
+            "Deliverables",
+            "Specified" if deliverable else "Missing",
+            deliverable,
+            "Concrete platform capabilities and outputs are identified in the request/replies."
+            if deliverable
+            else "List the concrete outputs, features, formats, and handover expectations.",
         )
+    )
+
+    # Content: distinguish actual content requirements from a generic background
+    # sentence. Promised source materials are evidence of an input, not proof that
+    # a complete content inventory, structure, and migration plan exists.
+    content_hit = first_match(
+        [
+            r"\b(?:lecture notes|PDF study materials|existing course materials|course content|learning materials)\b",
+        ]
+    ) or first_match(
+        [
+            r"\b(?:course materials|study materials|assignment content)\b",
+        ]
+    )
+    content_dependency = first_match(
+        [
+            r"\b(?:will|shall|provide|supply|share)\b.*\b(?:course materials|learning materials|content|documents|materials)\b",
+            r"\b(?:course materials|learning materials|content|documents|materials)\b.*\b(?:will be provided|to be supplied|provided by the client)\b",
+        ]
+    )
+    if content_hit:
+        results.append(
+            result(
+                "Content",
+                "Partially specified",
+                content_hit,
+                "Some content types/materials are identified, but the content inventory, structure, volume, formats, and migration responsibilities are not fully defined. Client-provided materials are still inputs, not evidence that they have been delivered.",
+            )
+        )
+    elif content_dependency:
+        results.append(
+            result(
+                "Content",
+                "Client dependency",
+                content_dependency,
+                "The client has committed to supplying content/materials, but the required inventory and actual delivery are not established.",
+            )
+        )
+    else:
+        results.append(
+            result(
+                "Content",
+                "Missing",
+                None,
+                "Identify required content types, structure, volume, formats, migration needs, and who creates or supplies each item.",
+            )
+        )
+
+    # Brand: a promise to provide assets must be classified as a dependency,
+    # never as supplied brand specifications.
+    brand_dependency = first_match(
+        [
+            r"\b(?:will|shall) provide\b.*\b(?:branding|brand guidelines|logos?|visual identity|style guide)\b",
+            r"\b(?:branding|brand guidelines|logos?|visual identity|style guide)\b.*\b(?:will be provided|to be provided|provided by the institute|provided by the client)\b",
+            r"\b(?:institutional branding and logos|brand assets)\b",
+        ]
+    )
+    brand_detail = first_match(
+        [
+            r"\b(?:brand guidelines|colour palette|color palette|typography|font family|design system|visual identity standards)\b",
+        ]
+    )
+    if brand_dependency:
+        results.append(
+            result(
+                "Brand",
+                "Client dependency",
+                brand_dependency,
+                "The client says branding assets will be provided; they are not present as supplied assets or detailed brand specifications. Request the logo files and current brand guidelines.",
+            )
+        )
+    elif brand_detail:
+        results.append(
+            result(
+                "Brand",
+                "Partially specified",
+                brand_detail,
+                "Some brand specifications are described, but verify that approved logo files, colours, typography, and usage rules are available.",
+            )
+        )
+    else:
+        results.append(
+            result(
+                "Brand",
+                "Missing",
+                None,
+                "Provide brand guidelines, logos, colours, typography, and approved visual assets.",
+            )
+        )
+
+    # Budget: only monetary values/limits or explicit budget statements count.
+    budget_hit = first_match(
+        [
+            r"\b(?:budget|budget range|spend limit|maximum spend|approved amount|price ceiling|project funding)\b",
+            r"\b(?:INR|USD|EUR|GBP|₹|\$)\s?\d",
+        ]
+    )
+    results.append(
+        result(
+            "Budget",
+            "Specified" if budget_hit else "Missing",
+            budget_hit,
+            "A budget or financial constraint is stated; confirm whether it is approved and what it covers."
+            if budget_hit
+            else "Confirm an approved budget or realistic budget range, currency, and any financial constraints.",
+        )
+    )
+
+    # Definition of Done: feature requests and launch dates are not project-wide
+    # acceptance criteria. Require measurable tests/outcomes and sign-off language.
+    dod_hit = first_match(
+        [
+            r"\b(?:acceptance criteria|acceptance tests|definition of done|success criteria|completion criteria|sign[- ]off conditions|go[- ]live criteria|measurable completion)\b",
+            r"\b(?:must achieve|at least|no more than|within \d+|less than \d+|uptime of \d+|response time of \d+)\b",
+        ]
+    )
+    results.append(
+        result(
+            "Definition of Done",
+            "Specified" if dod_hit else "Missing",
+            dod_hit,
+            "The brief contains explicit completion/acceptance conditions; verify who validates and signs off."
+            if dod_hit
+            else "Define measurable acceptance criteria, validation responsibilities, testing expectations, and sign-off conditions. A target launch date or individual feature description alone is not a Definition of Done.",
+        )
+    )
+
+    # Ownership: named teams/roles and their operational actions show partial
+    # role context. A project owner, decision authority, approver, and RACI-style
+    # responsibility assignment are needed for a complete ownership definition.
+    ownership_hit = first_match(
+        [
+            r"\brole[- ]based access\b",
+        ]
+    ) or first_match(
+        [
+            r"\b(?:faculty members|administrators?|academic department|IT department|administration team)\b.*\b(?:manage|review|provide|approve|decide|supply|generate|upload)\b",
+        ]
+    )
+    ownership_complete = first_match(
+        [
+            r"\b(?:project owner|product owner|project manager|decision[- ]maker|approval authority|responsible person|project lead|primary contact|sign[- ]off owner)\b",
+        ]
+    )
+    if ownership_complete:
+        results.append(
+            result(
+                "Ownership",
+                "Partially specified",
+                ownership_complete,
+                "A responsible role/contact is named, but verify named individuals, decision boundaries, and who owns delivery, validation, and final approval.",
+            )
+        )
+    elif ownership_hit:
+        results.append(
+            result(
+                "Ownership",
+                "Partially specified",
+                ownership_hit,
+                "Operational stakeholder roles are mentioned, but project ownership, decision-making authority, named contacts, and approval responsibilities are not assigned.",
+            )
+        )
+    else:
+        results.append(
+            result(
+                "Ownership",
+                "Missing",
+                None,
+                "Name the project owner, decision-makers, approvers, and day-to-day contacts; assign responsibility for delivery, content, testing, and sign-off.",
+            )
+        )
+
     return results
 
 
