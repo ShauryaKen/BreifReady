@@ -5258,17 +5258,10 @@ if st.session_state.active_view == "home":
 elif st.session_state.active_view == "example":
     ex_bundle = build_preanalyzed_example_bundle()
 
-    head_l, head_r = st.columns([3.5, 1.5])
-    with head_l:
-        st.title("Analyzed Example Brief")
-        st.caption(
-            "Pre-analyzed sample showing how BriefReady breaks down a vague client portal request into structured scope buckets."
-        )
-    with head_r:
-        st.write("")
-        if st.button("Open in Analyzer", type="primary", width="stretch"):
-            load_preanalyzed_example_into_workspace()
-            st.rerun()
+    st.title("Analyzed Example Brief")
+    st.caption(
+        "Explore this pre-analyzed sample to see how BriefReady breaks down a client request into structured scope buckets."
+    )
 
     ex_left, ex_right = st.columns([1, 1.35], gap="large")
 
