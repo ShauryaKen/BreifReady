@@ -5097,6 +5097,175 @@ def reset_workspace():
     delete_autosave()
 
 
+def assess_project_brief_completeness(
+    original_record: dict | None, reply_records: list[dict]
+) -> list[dict]:
+    """Assess six project-planning information areas from client-authored source text.
+
+    This is deliberately separate from requirement statuses and does not use Gemini.
+    Evidence is shown as a short verbatim sentence from the source that supplied it.
+    """
+    sources = []
+    if isinstance(original_record, dict) and isinstance(
+        original_record.get("content"), str
+    ):
+        sources.append(
+            (
+                original_record.get("label", "Original client request"),
+                original_record["content"],
+            )
+        )
+    for record in reply_records or []:
+        if isinstance(record, dict) and isinstance(record.get("content"), str):
+            sources.append((record.get("label", "Client reply"), record["content"]))
+
+    definitions = [
+        {
+            "name": "Deliverables",
+            "strong": r"\b(?:deliverables?|outputs?|hand[- ]over|to be delivered|will deliver|provide(?:d)? (?:the )?(?:platform|website|application|system|report|design|documentation))\b",
+            "partial": r"\b(?:build|develop|create|implement|launch|release|platform|website|application|system)\b",
+            "dependency": r"\b(?:will|shall|can) provide\b.{0,70}\b(?:deliverable|specification|document|content|asset|material)\b",
+            "gap": "List the concrete outputs, formats, and what constitutes handover.",
+        },
+        {
+            "name": "Content",
+            "strong": r"\b(?:content inventory|content guidelines|content requirements|course materials|product descriptions|copy deck|content migration|existing content)\b",
+            "partial": r"\b(?:content|materials|documents|course notes|images|text|copy)\b",
+            "dependency": r"\b(?:will|shall|provide|supply|share)\b.{0,70}\b(?:content|materials|documents|course notes|copy|images)\b",
+            "gap": "Identify required content, formats, volume, and who supplies or creates it.",
+        },
+        {
+            "name": "Brand",
+            "strong": r"\b(?:brand guidelines|brand identity|branding guidelines|logo(?:s)?|colour palette|color palette|typography|design system)\b",
+            "partial": r"\b(?:brand|branding|branded|visual identity)\b",
+            "dependency": r"\b(?:will|shall|provide|supply|share)\b.{0,70}\b(?:brand(?:ing)?|logo(?:s)?|style guide|visual identity)\b",
+            "gap": "Provide brand guidelines, logos, colours, typography, and approved assets.",
+        },
+        {
+            "name": "Budget",
+            "strong": r"\b(?:budget|budget range|spend limit|maximum spend|project cost|approved amount|price ceiling)\b",
+            "partial": r"\b(?:cost|pricing|price|financial constraint|funding)\b",
+            "dependency": r"\b(?:budget|cost|price|funding)\b.{0,50}\b(?:to be confirmed|not final|will confirm|pending|later)\b",
+            "gap": "Confirm an approved budget or realistic budget range.",
+        },
+        {
+            "name": "Definition of Done",
+            "strong": r"\b(?:definition of done|acceptance criteria|acceptance tests|success criteria|completion criteria|sign[- ]off criteria|measurable outcomes)\b",
+            "partial": r"\b(?:satisfactory|successful|ready for launch|quality standard|performance target|works as expected)\b",
+            "dependency": r"\b(?:acceptance criteria|success criteria|grading rules|sign[- ]off criteria)\b.{0,60}\b(?:will|later|pending|after|not yet|to be provided)\b",
+            "gap": "Define measurable acceptance criteria, validation responsibilities, and sign-off conditions.",
+        },
+        {
+            "name": "Ownership",
+            "strong": r"\b(?:project owner|product owner|project manager|decision[- ]maker|approval authority|approver|responsible person|project lead|primary contact)\b",
+            "partial": r"\b(?:our team|administration team|academic department|it department|faculty|administrator)\b",
+            "dependency": r"\b(?:will|shall|provide|confirm|share)\b.{0,70}\b(?:owner|approver|decision[- ]maker|responsible person|project lead|primary contact)\b",
+            "gap": "Name the project owner, decision-makers, approvers, and day-to-day contacts.",
+        },
+    ]
+
+    results = []
+    for spec in definitions:
+        hits = []
+        for label, content in sources:
+            for sentence in re.split(r"(?<=[.!?])\s+|\n+", content):
+                sentence = sentence.strip(" \t-*#")
+                if not sentence:
+                    continue
+                if re.search(spec["strong"], sentence, re.IGNORECASE):
+                    hits.append((label, sentence, "strong"))
+                elif re.search(spec["partial"], sentence, re.IGNORECASE):
+                    hits.append((label, sentence, "partial"))
+        dependency_hit = None
+        for label, content in sources:
+            for sentence in re.split(r"(?<=[.!?])\s+|\n+", content):
+                sentence = sentence.strip(" \t-*#")
+                if sentence and re.search(spec["dependency"], sentence, re.IGNORECASE):
+                    dependency_hit = (label, sentence)
+                    break
+            if dependency_hit:
+                break
+
+        if dependency_hit and not any(kind == "strong" for _, _, kind in hits):
+            status = "Client dependency"
+            evidence_source, evidence = dependency_hit
+            detail = "The client indicates this information is expected from them; it is not yet confirmed as supplied."
+        elif any(kind == "strong" for _, _, kind in hits):
+            status = "Specified"
+            evidence_source, evidence, _ = next(
+                hit for hit in hits if hit[2] == "strong"
+            )
+            detail = "The source contains an explicit reference to this planning area. Review the evidence for sufficient detail."
+        elif hits:
+            status = "Partially specified"
+            evidence_source, evidence, _ = hits[0]
+            detail = "The topic is mentioned, but the brief does not clearly define the required details."
+        else:
+            status = "Missing"
+            evidence_source, evidence = "", ""
+            detail = spec["gap"]
+
+        results.append(
+            {
+                "name": spec["name"],
+                "status": status,
+                "source": evidence_source,
+                "evidence": evidence,
+                "detail": detail,
+            }
+        )
+    return results
+
+
+def render_project_brief_completeness():
+    """Render an independent completeness review based on the original request and replies."""
+    records = assess_project_brief_completeness(
+        st.session_state.get("original_request_record"),
+        st.session_state.get("reply_records", []),
+    )
+    st.subheader("Project Brief Completeness")
+    st.caption(
+        "A separate planning-information audit. It does not change requirement statuses, "
+        "scope approvals, or implementation readiness."
+    )
+    counts = {
+        status: sum(row["status"] == status for row in records)
+        for status in (
+            "Specified",
+            "Partially specified",
+            "Client dependency",
+            "Missing",
+        )
+    }
+    metric_cols = st.columns(4)
+    for col, (status, count) in zip(metric_cols, counts.items()):
+        col.metric(status, count)
+
+    if not st.session_state.get("original_request_record"):
+        st.info(
+            "Analyze an original client request to assess project brief completeness."
+        )
+        return
+
+    for row in records:
+        with st.container(border=True):
+            left, right = st.columns([4, 1.4])
+            left.markdown(f"**{row['name']}**")
+            left.caption(row["detail"])
+            color = {
+                "Specified": "green",
+                "Partially specified": "orange",
+                "Client dependency": "blue",
+                "Missing": "red",
+            }[row["status"]]
+            right.markdown(f":{color}[**{row['status']}**]")
+            if row["evidence"]:
+                st.markdown(f"> “{row['evidence']}”")
+                st.caption(f"Source: {row['source']}")
+            else:
+                st.caption(f"Suggested follow-up: {row['detail']}")
+
+
 # ---------------------------------------------------------------------------
 # 7. Top Navigation Bar (Home / Analyze Request / Example Brief)
 # ---------------------------------------------------------------------------
@@ -5336,11 +5505,19 @@ else:
             "Start by adding the client's original request or loading a saved workspace. Your project sections will appear here once analyzed."
         )
 
-    tab_overview, tab_documents, tab_requirements, tab_changes, tab_outputs = st.tabs(
+    (
+        tab_overview,
+        tab_documents,
+        tab_requirements,
+        tab_completeness,
+        tab_changes,
+        tab_outputs,
+    ) = st.tabs(
         [
             ":material/home: Overview",
             ":material/folder_open: Documents & Request",
             ":material/checklist: Requirements",
+            ":material/fact_check: Brief Completeness",
             ":material/sync_alt: Change Requests",
             ":material/file_download: Outputs & Export",
         ]
@@ -5601,6 +5778,9 @@ else:
                                 )
                             except Exception as exc:
                                 st.error(f"Could not draft follow-up: {exc}")
+
+    with tab_completeness:
+        render_project_brief_completeness()
 
     with tab_changes:
         st.subheader("Change request review")
