@@ -324,6 +324,10 @@ def reply_quote_relevant_to_item(title: str, quote: str) -> bool:
             "backend", "data", "api", "endpoint", "dashboard feed",
             "redundant calls", "websocket", "polling", "real time sync", "load",
         },
+        "backend optimization": {
+            "backend", "api", "endpoint", "dashboard feed",
+            "redundant calls", "websocket", "polling", "real time sync", "load",
+        },
         "basic analytics tracking": {
             "analytics", "posthog", "tracking", "track", "event",
             "user login", "dashboard filter", "data sync", "export clicked",
@@ -331,6 +335,10 @@ def reply_quote_relevant_to_item(title: str, quote: str) -> bool:
         "dashboard ui revamp": {
             "dashboard", "ui", "design", "aesthetic", "typography",
             "responsive", "performance", "mobile",
+        },
+        "dashboard ux revamp": {
+            "dashboard", "ux", "ui", "design", "aesthetic", "typography",
+            "responsive", "performance", "mobile", "modern", "intuitive",
         },
         "administrator management": {
             "administrator",
@@ -370,6 +378,22 @@ def reply_quote_relevant_to_item(title: str, quote: str) -> bool:
         "event registration": {"event", "registration", "register", "capacity"},
         "manage own registrations": {"student", "registration", "cancel", "transfer"},
     }
+    if "backend" in t and "optimization" in t:
+        return any(
+            term in q
+            for term in (
+                "backend", "api", "endpoint", "dashboard feed", "redundant calls",
+                "websocket", "polling", "real time sync", "load",
+            )
+        )
+    if "dashboard" in t and ({"ux", "ui", "revamp"} & set(t.split())):
+        return any(
+            term in q
+            for term in (
+                "dashboard", "ux", "ui", "design", "aesthetic", "typography",
+                "responsive", "performance", "mobile", "modern", "intuitive",
+            )
+        )
     required = aliases.get(t)
     if required is not None:
         return any(term in q for term in required)

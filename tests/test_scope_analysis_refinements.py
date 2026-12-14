@@ -6,6 +6,7 @@ from briefready.domain.scope import (
     reply_quote_relevant_to_item,
     enforce_pending_proposal_language,
 )
+from briefready.services.reply_analysis import _split_backend_optimization_proposal
 
 
 def test_intake_invitation_is_not_a_specific_input_or_requirement():
@@ -37,6 +38,39 @@ def test_technical_reply_quotes_match_existing_requirement_topics():
         "Basic Analytics Tracking",
         "Use PostHog to track user_login and export_clicked.",
     )
+    assert reply_quote_relevant_to_item(
+        "Dashboard UX Revamp",
+        "Performance Speed: under 1.5 seconds on initial load and under 200ms interactions.",
+    )
+    assert reply_quote_relevant_to_item(
+        "Backend Optimization",
+        "The /api/dashboard-feed endpoint makes redundant calls.",
+    )
+
+
+def test_backend_endpoint_clarification_and_websocket_change_are_split():
+    quote = (
+        "4. Backend Optimization: The main culprit is the /api/dashboard-feed "
+        "endpoint—it's making way too many redundant calls. Let's also make sure "
+        "the real-time sync uses WebSockets instead of polling so we don't hammer the server."
+    )
+    proposals = _split_backend_optimization_proposal(
+        {
+            "title": "Backend Optimization Endpoint and WebSockets",
+            "category": "New Scope",
+            "source_quote": quote,
+            "effort_delta_days": 3,
+            "timeline_delta_days": 1,
+        },
+        quote,
+    )
+
+    assert [p["category"] for p in proposals] == ["Clarification", "New Scope"]
+    assert "/api/dashboard-feed" in proposals[0]["source_quote"]
+    assert "WebSockets" not in proposals[0]["source_quote"]
+    assert "WebSockets" in proposals[1]["source_quote"]
+    assert proposals[0]["effort_delta_days"] is None
+    assert proposals[1]["effort_delta_days"] is None
 
 
 def test_commercial_terms_are_distinguished_from_product_requirements():

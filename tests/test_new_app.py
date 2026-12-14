@@ -100,6 +100,16 @@ def test_analysis_records_declined_and_future(monkeypatch):
     assert [d["title"] for d in at.session_state["declined_items"]] == ["Blog"]
 
 
+def test_load_sample_project_selects_request_tab(monkeypatch):
+    at, _ = start(monkeypatch)
+    at = click(at, "Analyze Request")
+    at = click(at, "Load sample project")
+
+    assert not at.exception, at.exception
+    assert at.session_state["workspace_tabs"] == ":material/folder_open: Documents & Request"
+    assert at.session_state["raw_request_input"]
+
+
 def test_sow_has_exclusions_signoff_and_no_stale_deliverables(monkeypatch):
     at, _ = analyzed(monkeypatch)
     at = click(at, "Generate / Refresh SOW")

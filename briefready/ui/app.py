@@ -1500,9 +1500,15 @@ def render_scope_impact_analyzer():
                 st.rerun()
 
 
+REQUEST_TAB_LABEL = ":material/folder_open: Documents & Request"
+
+
 def load_sample_initial_request():
     """Populate the request widget safely before Streamlit instantiates it."""
     st.session_state.raw_request_input = SAMPLE_INITIAL_REQUEST
+    # The sample action is also available from Overview. Switch to the request
+    # form so the user can analyze the text they just loaded.
+    st.session_state["workspace_tabs"] = REQUEST_TAB_LABEL
 
 
 def load_sample_client_reply():
@@ -1814,12 +1820,14 @@ else:
     ) = st.tabs(
         [
             ":material/home: Overview",
-            ":material/folder_open: Documents & Request",
+            REQUEST_TAB_LABEL,
             ":material/checklist: Requirements",
             ":material/fact_check: Brief Completeness",
             ":material/sync_alt: Change Requests",
             ":material/file_download: Outputs & Export",
-        ]
+        ],
+        key="workspace_tabs",
+        on_change="rerun",
     )
 
     with tab_overview:
