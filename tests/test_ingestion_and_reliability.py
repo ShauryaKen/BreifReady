@@ -10,6 +10,7 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 import briefready_export as ex
+from briefready_core import FOLLOWUP_DRAFT_PROMPT
 
 HERE = os.path.dirname(__file__)
 APP = os.path.join(HERE, "../main.py")
@@ -147,15 +148,22 @@ def click(at, label):
     return at.run()
 
 
-def test_guardrails_in_full_flow_and_prioritised_questions(monkeypatch):
+def test_analysis_waits_for_explicit_followup_selection(monkeypatch):
     at = go(boot(monkeypatch, Behaviour()))
     assert not at.exception, at.exception
     st_ = {i["title"]: i["status"] for i in at.session_state["brief_items"]}
     assert st_["Booking website"] == "Confirmed"
     assert st_["Hosting"] in ("Missing", "Unclear")   # no real quote -> can never stay Confirmed
     assert st_["Invented"] == "Unclear"          # fabricated quote -> downgraded
+    assert at.session_state["followup_msg_input"] == FOLLOWUP_DRAFT_PROMPT
+
+    deadline = next(i for i in at.session_state["brief_items"] if i["title"] == "Deadline")
+    at.checkbox(key=f"workspace_prob_{deadline['id']}").check()
+    at.run()
+    at = click(at, "Draft client follow-up")
     msg = at.session_state["followup_msg_input"]
-    assert msg.index("exact deadline") < msg.index("What does modern mean?")   # High before Low
+    assert "exact deadline" in msg
+    assert "What does modern mean?" not in msg
     assert re.search(r"^1\. ", msg, re.M)
 
 

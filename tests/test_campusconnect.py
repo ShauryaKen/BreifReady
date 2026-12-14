@@ -4,6 +4,7 @@ import re
 import types as pytypes
 
 import test_ingestion_and_reliability as base
+from briefready_core import FOLLOWUP_DRAFT_PROMPT
 
 ORIGINAL = """Initial Client Brief
 
@@ -202,9 +203,30 @@ def test_brief_has_no_stale_pending_text_or_invented_inputs(monkeypatch):
 
 def test_followup_does_not_ask_for_approvals(monkeypatch):
     at = run_all(monkeypatch)
+    assert at.session_state["followup_msg_input"] == FOLLOWUP_DRAFT_PROMPT
+
+    overlap = next(
+        item for item in at.session_state["brief_items"]
+        if item["title"] == "Overlapping Event Registration Policy"
+    )
+    at.checkbox(key=f"workspace_prob_{overlap['id']}").check()
+    at.run()
+    at = base.click(at, "Draft client follow-up")
     msg = at.session_state["followup_msg_input"]
     assert "not part of the approved scope" not in msg
     assert "overlapping" in msg.lower() or "What rule should the platform apply" in msg
+
+
+def test_followup_can_include_brief_completeness_gaps(monkeypatch):
+    at = run_all(monkeypatch)
+    budget_key = "workspace_completeness_brief_completeness_budget"
+    at.checkbox(key=budget_key).check()
+    at.run()
+    at = base.click(at, "Draft client follow-up")
+
+    msg = at.session_state["followup_msg_input"].lower()
+    assert "budget range and currency" in msg
+    assert "not specified" not in msg
 
 
 def test_dependencies_are_separate_and_specific(monkeypatch):

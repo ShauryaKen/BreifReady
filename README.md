@@ -34,7 +34,7 @@ Without it the PDF falls back to ASCII (`INR`).
 ## Using it (no walkthrough needed)
 
 1. **Documents & Request** → paste the client message and/or add files (PDF, DOCX, XLSX, CSV, EML, TXT, VTT/SRT) → *Analyze original request*. Use *Load sample request* to try it.
-2. **Requirements** → Confirmed / Pending / Unclear / Missing cards with quotes and evidence locations (page, section, row, timestamp). Each card has **Reopen item** and **Override status** (a reason is required and logged).
+2. **Requirements** → Confirmed / Pending / Unclear / Missing cards with quotes and evidence locations (page, section, row, timestamp). Select requirement questions and gaps from **Brief Completeness**, then click **Draft client follow-up**; analysis does not draft a message automatically. Each card has **Reopen item** and **Override status** (a reason is required and logged).
 3. **Change Requests** → paste a client reply → *Analyze this reply*. Changes are classified (new scope vs clarification), given an indicative effort/timeline delta and a draft change-order clause. Nothing enters scope until you press **Approve**.
 4. **Outputs & Export** → follow-up questions (short, numbered, prioritised), project brief, **Statement of Work** (PDF / DOCX / Markdown; edit the text first and the download matches), JSON snapshot.
 

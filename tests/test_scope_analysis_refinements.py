@@ -7,6 +7,7 @@ from briefready.domain.scope import (
     enforce_pending_proposal_language,
 )
 from briefready.services.reply_analysis import _split_backend_optimization_proposal
+from briefready.services.completeness import completeness_followup_items
 
 
 def test_intake_invitation_is_not_a_specific_input_or_requirement():
@@ -78,6 +79,22 @@ def test_commercial_terms_are_distinguished_from_product_requirements():
     assert is_commercial_term("Two rounds of revisions after review")
     assert is_commercial_term("Revisions Policy: Two rounds after Wednesday's review")
     assert not is_commercial_term("Track dashboard_filter_applied in PostHog")
+
+
+def test_brief_completeness_gaps_become_followup_candidates():
+    items = completeness_followup_items(
+        [
+            {"name": "Budget", "status": "Missing", "detail": "Set a budget."},
+            {"name": "Brand", "status": "Client dependency", "detail": "Assets are owed."},
+            {"name": "Ownership", "status": "Partially specified", "detail": "Owner unclear."},
+            {"name": "Deliverables", "status": "Specified", "detail": "Complete."},
+        ]
+    )
+
+    assert [item["title"] for item in items] == ["Budget", "Brand", "Ownership"]
+    assert [item["status"] for item in items] == ["Missing", "Pending", "Unclear"]
+    assert "budget range" in items[0]["question"]
+    assert "When can you share" in items[1]["question"]
 
 
 def test_clarification_language_does_not_claim_approval_is_required():

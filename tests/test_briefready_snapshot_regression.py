@@ -4,6 +4,7 @@ import re
 import types as pytypes
 
 import test_ingestion_and_reliability as base
+from briefready_core import FOLLOWUP_DRAFT_PROMPT
 
 
 ORIGINAL = (
@@ -164,4 +165,4 @@ def test_latest_snapshot_failure_modes_are_reconciled(monkeypatch):
     deadline = next(p for p in proposals if p["category"] == "Timeline Change")
     assert deadline["effort_delta_days"] is None
     assert deadline["timeline_delta_days"] is None
-    assert "confirm the year" in at.session_state["followup_msg_input"].lower(), at.session_state["followup_msg_input"]
+    assert at.session_state["followup_msg_input"] == FOLLOWUP_DRAFT_PROMPT

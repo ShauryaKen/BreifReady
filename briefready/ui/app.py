@@ -10,6 +10,7 @@ from briefready_core import (
     MEASURABLE_METRIC_RE,
     VAGUE_UX_TERMS_RE,
     LLMError,
+    FOLLOWUP_DRAFT_PROMPT,
     build_followup_message,
     classify_llm_error,
     md_escape,
@@ -43,6 +44,10 @@ from briefready.ui.requirements import (
     render_analyzed_brief_board as _render_analyzed_brief_board,
     render_project_brief_completeness as _render_project_brief_completeness,
     render_scope_card as _render_scope_card,
+)
+from briefready.services.completeness import (
+    assess_project_brief_completeness,
+    completeness_followup_items,
 )
 from briefready.services.analysis import (
     InitialAnalysisDependencies,
@@ -594,7 +599,6 @@ def init_state():
         "sow_input": "",
         "sow_autogen": "",
         "json_snapshot_text": "",
-        "reply_scope_mode": "All Open Problems (Pending + Unclear + Missing)",
         "last_error_tb": "",
         "next_id": 1,
         "scope_impact_proposals": [],
@@ -626,6 +630,14 @@ def get_open_problem_items() -> list[dict]:
         if not it.get("is_future_possibility")
         and it["status"] in ("Pending", "Unclear", "Missing")
     ]
+
+
+def get_completeness_followup_items() -> list[dict]:
+    records = assess_project_brief_completeness(
+        st.session_state.get("original_request_record"),
+        st.session_state.get("reply_records", []),
+    )
+    return completeness_followup_items(records)
 
 
 def get_future_possibility_items() -> list[dict]:
@@ -1297,10 +1309,11 @@ Current Open Pending, Unclear & Missing Items Caught by the App:
 
 
 def generate_targeted_followup(target_items: list[dict], limit=None):
-    """Deterministic, numbered, prioritised client message (no AI call, so it cannot hallucinate)."""
+    """Draft a client message only from questions the user selected."""
     st.session_state.followup_msg_input = build_followup_message(
         target_items, limit=limit
     )
+    st.session_state.followup_autogen = st.session_state.followup_msg_input
     st.session_state.json_snapshot_text = build_json_snapshot()
     st.session_state.last_error_tb = ""
 
@@ -2034,57 +2047,56 @@ else:
                 key_prefix="workspace",
             )
             st.divider()
-            st.subheader("Open questions and missing information")
-            if not open_problems:
-                st.success(
-                    "No active Pending, Unclear, or Missing items were detected."
-                )
-            else:
-                st.caption("Select the items you want to ask the client about.")
-                selected = []
+            st.subheader("Choose questions for the client follow-up")
+            completeness_items = get_completeness_followup_items()
+            selected = []
+            if open_problems:
+                st.markdown("**Requirement questions**")
                 icons = {
                     "Pending": ":material/schedule:",
                     "Unclear": ":material/warning:",
                     "Missing": ":material/help:",
                 }
                 for item in open_problems:
-                    label = f"{icons.get(item.get('status'), '')} **{item.get('title', 'Untitled')}** — {item.get('status')}"
+                    label = f"{icons.get(item.get('status'), '')} {item.get('title', 'Untitled')} — {item.get('status')}"
                     if st.checkbox(label, key=f"workspace_prob_{item['id']}"):
                         selected.append(item)
-                st.radio(
-                    "Include in follow-up",
-                    [
-                        "All Open Problems (Pending + Unclear + Missing)",
-                        "Only Selected Problems",
-                    ],
-                    key="reply_scope_mode",
-                    horizontal=True,
+
+            if completeness_items:
+                st.markdown("**Brief completeness gaps**")
+                for item in completeness_items:
+                    status = item.get("completeness_status", item.get("status"))
+                    label = f"{item['title']} — {status}"
+                    if st.checkbox(
+                        label,
+                        key=f"workspace_completeness_{item['id']}",
+                    ):
+                        selected.append(item)
+                    st.caption(item.get("question", ""))
+
+            if not open_problems and not completeness_items:
+                st.success(
+                    "No open requirement questions or brief-completeness gaps need follow-up."
                 )
-                if st.button("Draft client follow-up", type="primary", width="stretch"):
-                    chosen = (
-                        selected
-                        if st.session_state.reply_scope_mode == "Only Selected Problems"
-                        else open_problems
-                    )
-                    if not chosen:
-                        st.warning(
-                            "Select at least one question, or choose all open questions."
-                        )
-                    else:
-                        with st.spinner("Drafting a focused client follow-up..."):
-                            try:
-                                generate_targeted_followup(
-                                    chosen,
-                                    limit=None
-                                    if st.session_state.reply_scope_mode
-                                    == "Only Selected Problems"
-                                    else 7,
-                                )
-                                st.success(
-                                    "Draft created. Review it in Outputs & Export before sending."
-                                )
-                            except Exception as exc:
-                                st.error(f"Could not draft follow-up: {exc}")
+            else:
+                if selected:
+                    st.caption(f"{len(selected)} question(s) selected.")
+                else:
+                    st.info("Select at least one item above before drafting the follow-up.")
+                if st.button(
+                    "Draft client follow-up",
+                    type="primary",
+                    width="stretch",
+                    disabled=not selected,
+                ):
+                    with st.spinner("Drafting a focused client follow-up..."):
+                        try:
+                            generate_targeted_followup(selected, limit=None)
+                            st.success(
+                                "Draft created. Review it in Outputs & Export before sending."
+                            )
+                        except Exception as exc:
+                            st.error(f"Could not draft follow-up: {exc}")
 
     with tab_completeness:
         render_project_brief_completeness()
@@ -2123,6 +2135,10 @@ else:
                     file_name="briefready_client_followup.md",
                     mime="text/markdown",
                     width="stretch",
+                    disabled=(
+                        st.session_state.followup_msg_input
+                        == FOLLOWUP_DRAFT_PROMPT
+                    ),
                 )
             with out_brief:
                 st.caption(

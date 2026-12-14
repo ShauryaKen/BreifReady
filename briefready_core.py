@@ -781,6 +781,12 @@ def decompose_compound_item(
 # ---------------------------------------------------------------------------
 # Follow-up questions, checklists, brief
 # ---------------------------------------------------------------------------
+FOLLOWUP_DRAFT_PROMPT = (
+    "No follow-up drafted yet. In Requirements, select the questions and "
+    "brief-completeness gaps you want to ask about, then click Draft client follow-up."
+)
+
+
 def _question_text(it: dict) -> str:
     base = " ".join((it.get("question") or default_question(it)).split())
     quote = (it.get("quote") or "").strip()

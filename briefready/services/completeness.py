@@ -256,3 +256,65 @@ def assess_project_brief_completeness(
 
     return results
 
+
+_COMPLETENESS_QUESTIONS = {
+    "Deliverables": "Could you confirm the complete list of deliverables, required formats, and handover expectations?",
+    "Content": "What content needs to be included, in what formats and volume, and who will supply it?",
+    "Brand": "Could you share the approved brand guidelines, logos, colours, and typography?",
+    "Budget": "What approved budget range and currency should we plan around, and what should it cover?",
+    "Definition of Done": "What measurable acceptance criteria, tests, and sign-off conditions will define completion?",
+    "Ownership": "Who is the project owner, decision-maker, and final approver?",
+}
+
+
+def completeness_followup_items(records: list[dict]) -> list[dict]:
+    """Convert incomplete brief-audit rows into selectable client questions."""
+    items = []
+    for row in records or []:
+        audit_status = row.get("status")
+        if audit_status == "Specified":
+            continue
+
+        name = str(row.get("name") or "Brief detail")
+        if audit_status == "Client dependency":
+            status = "Pending"
+            if name == "Brand":
+                question = "When can you share the brand assets and guidelines?"
+            elif name == "Content":
+                question = "When can you share the content materials and confirm the inventory?"
+            else:
+                question = f"When can you provide the client input needed for {name.lower()}?"
+        elif audit_status == "Missing":
+            status = "Missing"
+            question = _COMPLETENESS_QUESTIONS.get(
+                name, f"Could you provide the missing details for {name.lower()}?"
+            )
+        elif audit_status == "Partially specified":
+            status = "Unclear"
+            question = _COMPLETENESS_QUESTIONS.get(
+                name, f"Could you clarify the remaining details for {name.lower()}?"
+            )
+        else:
+            continue
+
+        slug = re.sub(r"[^a-z0-9]+", "_", name.casefold()).strip("_")
+        items.append(
+            {
+                "id": f"brief_completeness_{slug}",
+                "title": name,
+                "status": status,
+                "access_stage": "not_applicable",
+                "priority": None,
+                "quote": row.get("evidence") or "Not mentioned in request",
+                "reason": row.get("detail", ""),
+                "question": question,
+                "is_future_possibility": False,
+                "has_pending_dependency": audit_status == "Client dependency",
+                "is_brief_completeness_item": True,
+                "completeness_status": audit_status,
+                "source": row.get("source", ""),
+                "requires_scope_approval": False,
+            }
+        )
+    return items
+

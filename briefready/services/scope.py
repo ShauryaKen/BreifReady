@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 import re
 
-from briefready_core import build_followup_message
+from briefready_core import FOLLOWUP_DRAFT_PROMPT
 from briefready.domain.requirements import recompute_project_summary
 from briefready.domain.scope import (
     dedupe_client_inputs,
@@ -575,20 +575,13 @@ def rebuild_approved_scope_state(state, deps) -> None:
         summary, state.brief_items
     )
 
-    if pending:
-        names = ", ".join(p.get("title", "proposed change") for p in pending)
-        state.followup_msg_input = (
-            "Hello! Thank you for the update. We have recorded the requested changes: "
-            + names
-            + ". They are currently under review and are not yet included in the approved project scope. "
-            "We will confirm the revised deliverables, estimates, and schedule after the change requests are approved."
-        )
-        state.followup_autogen = state.followup_msg_input
-    else:
-        current = state.get("followup_msg_input", "")
-        if not current.strip() or current == state.get("followup_autogen"):
-            fresh = build_followup_message(state.brief_items)
-            state.followup_msg_input = fresh
-            state.followup_autogen = fresh
+    current = state.get("followup_msg_input", "")
+    if (
+        not current.strip()
+        or current == FOLLOWUP_DRAFT_PROMPT
+        or current == state.get("followup_autogen")
+    ):
+        state.followup_msg_input = FOLLOWUP_DRAFT_PROMPT
+        state.followup_autogen = ""
 
 

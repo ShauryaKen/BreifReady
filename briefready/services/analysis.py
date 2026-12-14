@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from briefready_core import build_followup_message
+from briefready_core import FOLLOWUP_DRAFT_PROMPT
 from briefready.ai.client import call_gemini_structured
 from briefready.ai.prompts import initial_request_prompt
 from briefready.domain.requirements import InitialBriefResponse
@@ -129,8 +129,8 @@ def run_initial_analysis(request_text: str, state, deps: InitialAnalysisDependen
     state.declined_items = declined_records
     state.scope_impact_proposals = []
     state.scope_impact_summary = ""
-    state.followup_msg_input = build_followup_message(final_items)
-    state.followup_autogen = state.followup_msg_input
+    state.followup_msg_input = FOLLOWUP_DRAFT_PROMPT
+    state.followup_autogen = ""
     deps.sync_generated_outputs()
     state.last_error_tb = ""
 
