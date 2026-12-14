@@ -15,6 +15,9 @@ export GEMINI_API_KEY="your-key"                        # or put it in .streamli
 streamlit run app.py
 ```
 
+The `app.py` entry point starts the UI in `briefready/ui/app.py`. The historical
+`main.py` entry point remains available for existing local workflows.
+
 `.streamlit/secrets.toml` (never commit this file):
 
 ```toml
@@ -50,6 +53,46 @@ The model proposes; plain Python verifies (`briefready_core.py`):
 - items are de-duplicated; client-declined items are recorded and become SoW exclusions;
 - the SoW lists only Confirmed baseline items and explicitly approved changes.
 
+## Architecture
+
+```text
+app.py                         Streamlit entry point
+main.py                        Compatibility launcher
+briefready/
+  ai/client.py                 Gemini configuration, caching, retries, validation
+  ai/prompts.py                Initial request prompt construction
+  domain/requirements.py       Pydantic schemas and deterministic requirement rules
+  domain/evidence.py           Quote verification and evidence attribution
+  domain/scope.py              Scope matching and approval language rules
+  services/analysis.py         Initial request analysis
+  services/reply_analysis.py   Reply analysis and scope proposal workflow
+  services/completeness.py     Evidence-based brief completeness audit
+  services/sow.py              Confirmed baseline and approved-change SOW
+  services/scope.py            Approval-gated scope state rebuilding
+  services/snapshots.py        Snapshot serialization and restoration
+  ingestion/parsers.py         File parsing and source location attribution
+  infrastructure/workspace.py Autosave, cleanup, and browser restoration
+  ui/app.py                    Streamlit app entry and workflow routing
+  ui/requirements.py           Requirement board and completeness components
+  ui/exports.py                Export download controls
+briefready_core.py             Deterministic guardrails and snapshot primitives
+briefready_export.py           Markdown, PDF, and DOCX generation
+```
+
+The AI client does not render UI, parsers retain evidence locations, and the
+domain and service modules contain no Streamlit rendering. Stateful workflows
+receive workspace state and explicit callbacks from the UI boundary. Deterministic
+verification continues to use `briefready_core.py` as the shared rules foundation.
+The original PDF/DOCX generator remains the single export implementation.
+
+## Environment and configuration
+
+Use Python 3.11 or newer, then install the pinned-by-range dependencies from
+`requirements.txt` in a virtual environment. Set `GEMINI_API_KEY` as an
+environment variable or in `.streamlit/secrets.toml`; optional model, temperature,
+and timezone settings are listed in the example above. Keep the secrets file out
+of version control.
+
 ## Reliability
 
 Per-request timeout, 60 s total budget per action, fast failure on bad keys, rate-limit
@@ -59,7 +102,7 @@ friendly error messages, size limits (15 MB per file, 80 PDF pages, 120k charact
 ## Tests
 
 ```bash
-pytest tests -q
+python -m pytest -q
 ```
 
 The suite uses a **fake Gemini client** (no network, no key). It covers the deterministic
