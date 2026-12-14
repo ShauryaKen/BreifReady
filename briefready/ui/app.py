@@ -589,6 +589,8 @@ def init_state():
         "original_request_record": None,
         "reply_records": [],
         "clear_reply_next_run": False,
+        "initial_analysis_error": "",
+        "reply_analysis_error": "",
         "upload_epoch": 0,
         "project_summary": "",
         "brief_items": [],
@@ -1554,6 +1556,8 @@ def reset_workspace():
         "sow_input",
         "json_snapshot_text",
         "last_error_tb",
+        "initial_analysis_error",
+        "reply_analysis_error",
     ):
         st.session_state[k] = ""
     st.session_state.original_request_record = None
@@ -1953,6 +1957,7 @@ else:
                 on_click=load_sample_initial_request,
             )
             if c2.button("Analyze original request", type="primary", width="stretch"):
+                st.session_state.initial_analysis_error = ""
                 combined_request, notes, warnings = combine_uploaded_sources(
                     st.session_state.raw_request_input,
                     initial_uploads,
@@ -1972,10 +1977,24 @@ else:
                     ):
                         try:
                             run_initial_analysis(combined_request)
+                            st.session_state.initial_analysis_error = ""
                             st.rerun()
                         except Exception as exc:
                             st.session_state.last_error_tb = traceback.format_exc()
-                            st.error(f"Analysis failed: {exc}")
+                            st.session_state.initial_analysis_error = str(exc)
+            if st.session_state.initial_analysis_error:
+                st.error(
+                    f"Analysis failed: {st.session_state.initial_analysis_error}"
+                )
+                st.caption(
+                    "Your request is still in the form. Retry analysis when the AI service is available, or open the built-in analyzed example to continue the walkthrough without an API call."
+                )
+                if st.button(
+                    "Open analyzed example",
+                    key="open_example_after_initial_analysis_error",
+                ):
+                    st.session_state.active_view = "example"
+                    st.rerun()
         else:
             render_locked_message(
                 st.session_state.original_request_record, "workspace_original"
@@ -2018,6 +2037,7 @@ else:
                 on_click=load_sample_client_reply,
             )
             if x2.button("Analyze this reply", type="primary", width="stretch"):
+                st.session_state.reply_analysis_error = ""
                 combined_reply, notes, warnings = combine_uploaded_sources(
                     st.session_state.reply_text_input, reply_uploads, "Client Reply"
                 )
@@ -2033,10 +2053,24 @@ else:
                     ):
                         try:
                             run_reply_reanalysis(combined_reply)
+                            st.session_state.reply_analysis_error = ""
                             st.rerun()
                         except Exception as exc:
                             st.session_state.last_error_tb = traceback.format_exc()
-                            st.error(f"Reply analysis failed: {exc}")
+                            st.session_state.reply_analysis_error = str(exc)
+            if st.session_state.reply_analysis_error:
+                st.error(
+                    f"Reply analysis failed: {st.session_state.reply_analysis_error}"
+                )
+                st.caption(
+                    "Your reply is still in the form. Retry after the AI service recovers, or open the built-in analyzed example to keep exploring."
+                )
+                if st.button(
+                    "Open analyzed example",
+                    key="open_example_after_reply_analysis_error",
+                ):
+                    st.session_state.active_view = "example"
+                    st.rerun()
         if st.session_state.last_error_tb:
             with st.expander("Technical error details"):
                 st.code(st.session_state.last_error_tb)

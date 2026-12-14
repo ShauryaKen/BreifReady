@@ -198,6 +198,12 @@ def test_rate_limit_moves_on_then_gives_up_quickly(monkeypatch):
     at = go(boot(monkeypatch, beh))
     assert beh.calls == ["m1", "m2"]            # one attempt per model, no sleeping retries
     assert any("rate-limited" in e.value for e in at.error)
+    assert at.session_state["raw_request_input"] == REQUEST
+    assert any(b.label == "Open analyzed example" for b in at.button)
+
+    at = click(at, "Open analyzed example")
+    assert at.session_state["active_view"] == "example"
+    assert not at.exception, at.exception
 
 
 def test_identical_action_is_served_from_cache(monkeypatch):
