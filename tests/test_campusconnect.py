@@ -254,6 +254,11 @@ def test_select_everything_checks_requirements_and_completeness(monkeypatch):
 
     assert all(at.session_state[key] for key in requirement_keys)
     assert all(at.session_state[key] for key in completeness_keys)
+    at = base.click(at, "Draft client follow-up")
+    msg = at.session_state["followup_msg_input"]
+    assert "Before I start" in msg
+    assert "budget range and currency" in msg.lower()
+    assert not any("Could not draft follow-up" in alert.value for alert in at.error)
 
 
 def test_dependencies_are_separate_and_specific(monkeypatch):

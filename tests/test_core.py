@@ -149,6 +149,23 @@ def test_followup_limit_holds_back_rest():
     msg = c.build_followup_message(items, limit=7)
     assert "Q7?" in msg and "Q8?" not in msg and "held back 3" in msg
 
+
+def test_followup_sorts_numeric_and_string_ids_together():
+    items = [
+        mk(id=2, title="Requirement", status="Unclear", question="Clarify requirement?"),
+        mk(
+            id="brief_completeness_budget",
+            title="Budget",
+            status="Missing",
+            question="What budget should we plan around?",
+        ),
+    ]
+
+    msg = c.build_followup_message(items, limit=None)
+
+    assert "Clarify requirement?" in msg
+    assert "What budget should we plan around?" in msg
+
 def test_unclear_question_cites_the_quote():
     assert 'You wrote: "modern"' in c.build_followup_message(open_items())
 

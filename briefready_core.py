@@ -521,12 +521,17 @@ def default_question(it: dict) -> str:
 
 
 def sort_open_items(items: list) -> list:
+    def stable_id_key(value):
+        if isinstance(value, (int, float)):
+            return (0, value)
+        return (1, str(value))
+
     return sorted(
         items,
         key=lambda it: (
             PRIORITY_RANK[item_priority(it)],
             STATUS_RANK.get(it.get("status"), 9),
-            it.get("id", 0),
+            stable_id_key(it.get("id", 0)),
         ),
     )
 
