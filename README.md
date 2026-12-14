@@ -15,6 +15,9 @@ export GEMINI_API_KEY="your-key"                        # or put it in .streamli
 streamlit run app.py
 ```
 
+The `app.py` entry point starts the UI in `briefready/ui/app.py`. The historical
+`main.py` entry point remains available for existing local workflows.
+
 `.streamlit/secrets.toml` (never commit this file):
 
 ```toml
@@ -50,6 +53,37 @@ The model proposes; plain Python verifies (`briefready_core.py`):
 - items are de-duplicated; client-declined items are recorded and become SoW exclusions;
 - the SoW lists only Confirmed baseline items and explicitly approved changes.
 
+## Architecture
+
+```text
+app.py                         Streamlit entry point
+main.py                        Compatibility launcher
+briefready/
+  ai/client.py                 Gemini configuration, caching, retries, validation
+  domain/requirements.py       Pydantic request, reply, and change schemas
+  ingestion/parsers.py         File parsing and source location attribution
+  infrastructure/workspace.py Workspace autosave, cleanup, and restoration
+  ui/app.py                    Streamlit workflow and presentation
+briefready_core.py             Deterministic guardrails and snapshot primitives
+briefready_export.py           Markdown, PDF, and DOCX generation
+```
+
+The AI client does not render UI, parsers retain evidence locations, and the
+domain schema and workspace persistence modules contain no Streamlit rendering.
+Deterministic verification continues to use `briefready_core.py` as the shared rules foundation. The UI
+workflow still coordinates several stateful business operations; moving those
+into independent services is the next architectural step, since they currently
+depend on Streamlit session state and must preserve its approval and snapshot
+behavior.
+
+## Environment and configuration
+
+Use Python 3.11 or newer, then install the pinned-by-range dependencies from
+`requirements.txt` in a virtual environment. Set `GEMINI_API_KEY` as an
+environment variable or in `.streamlit/secrets.toml`; optional model, temperature,
+and timezone settings are listed in the example above. Keep the secrets file out
+of version control.
+
 ## Reliability
 
 Per-request timeout, 60 s total budget per action, fast failure on bad keys, rate-limit
@@ -59,7 +93,7 @@ friendly error messages, size limits (15 MB per file, 80 PDF pages, 120k charact
 ## Tests
 
 ```bash
-pytest tests -q
+python -m pytest -q
 ```
 
 The suite uses a **fake Gemini client** (no network, no key). It covers the deterministic

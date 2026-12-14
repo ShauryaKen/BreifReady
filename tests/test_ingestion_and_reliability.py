@@ -20,13 +20,9 @@ APP = os.path.join(HERE, "../main.py")
 # ---------------------------------------------------------------------------
 @pytest.fixture(scope="module")
 def parsers():
-    lines = open(APP, encoding="utf-8").read().split("\n")
-    a = next(i for i, l in enumerate(lines) if l.startswith("def _decode_uploaded_text"))
-    b = next(i for i, l in enumerate(lines) if l.startswith("def init_state"))
-    ns = {}
-    header = "import csv, html, re\nfrom email import policy\nfrom email.parser import BytesParser\nfrom io import BytesIO\n"
-    exec(header + "\n".join(lines[a:b]), ns)
-    return ns
+    import briefready.ingestion.parsers as parser_module
+
+    return vars(parser_module)
 
 
 class Up:
