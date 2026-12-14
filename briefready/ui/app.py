@@ -19,9 +19,13 @@ from briefready_core import (
 from briefready.ingestion.parsers import combine_uploaded_sources, extract_uploaded_source
 from briefready.domain.scope import (
     dedupe_client_inputs,
+    extract_client_dependency_records,
+    is_client_dependency_statement,
     enforce_pending_proposal_language,
     normalize_dependency_key,
     proposal_matches_item,
+    reply_quote_relevant_to_item,
+    is_commercial_term,
 )
 from briefready.domain.evidence import (
     apply_deterministic_guardrails,
@@ -949,6 +953,39 @@ def is_existing_requirement_restatement(
     if not c:
         return False
     aliases = {
+        "backend data optimization": {
+            "backend",
+            "data",
+            "api",
+            "endpoint",
+            "dashboard feed",
+            "redundant calls",
+            "websocket",
+            "polling",
+            "real time sync",
+            "load",
+        },
+        "basic analytics tracking": {
+            "analytics",
+            "posthog",
+            "tracking",
+            "track",
+            "event",
+            "user login",
+            "dashboard filter",
+            "data sync",
+            "export clicked",
+        },
+        "dashboard ui revamp": {
+            "dashboard",
+            "ui",
+            "design",
+            "aesthetic",
+            "typography",
+            "responsive",
+            "performance",
+            "mobile",
+        },
         "product catalogue": ("product", "catalogue"),
         "customer registration": ("customer", "registration"),
         "shopping cart": ("shopping", "cart"),
@@ -1127,156 +1164,10 @@ def derive_legacy_baseline(data: dict) -> dict:
 
 
 
-def is_client_dependency_statement(quote: str) -> bool:
-    """Identify client-provided inputs/conditions, not product capabilities."""
-    text = str(quote or "").casefold()
-    input_terms = (
-        "credentials",
-        "api key",
-        "organizer list",
-        "account list",
-        "branding",
-        "logo",
-        "campus details",
-        "email domain",
-        "will provide",
-        "will send",
-        "will supply",
-        "provide access",
-    )
-    action_terms = (
-        "provide",
-        "provided",
-        "providing",
-        "send",
-        "supply",
-        "after reviewing",
-        "after review",
-    )
-    return any(term in text for term in input_terms) and any(
-        term in text for term in action_terms
-    )
 
 
-def extract_client_dependency_records(reply_text: str, reply_label: str) -> list[dict]:
-    """One record per input the client says they will provide; quotes are verbatim, no invented dates."""
-    records: list[dict] = []
-    seen = set()
-    terms = (
-        "credentials",
-        "api key",
-        "organizer list",
-        "account list",
-        "branding",
-        "logo",
-        "campus details",
-        "email domain",
-    )
-    filler = {
-        "the",
-        "a",
-        "an",
-        "our",
-        "your",
-        "their",
-        "and",
-        "or",
-        "of",
-        "we",
-        "will",
-        "also",
-        "then",
-        "provide",
-        "provides",
-        "send",
-        "supply",
-        "with",
-        "plus",
-        "both",
-    }
-    for sentence in re.split(r"(?<=[.!?])\s+", reply_text.strip()):
-        q = sentence.strip()
-        if not q or not is_client_dependency_statement(q):
-            continue
-        for term in terms:
-            m = re.search(
-                rf"((?:[A-Za-z]+\s+){{0,2}}?)\b{re.escape(term)}\b", q, flags=re.I
-            )
-            if not m:
-                continue
-            prefix = [w for w in m.group(1).split() if w.lower() not in filler]
-            phrase = " ".join([*prefix, term]).strip()
-            title = phrase[:1].upper() + phrase[1:]
-            key = normalize_dependency_key(title)
-            if key in seen:
-                continue
-            seen.add(key)
-            records.append(
-                {
-                    "title": title,
-                    "description": f"Client has stated they will provide: {phrase}.",
-                    "condition": "As stated by the client; confirm the delivery date.",
-                    "related_to": "",
-                    "status": "Conditional — Awaiting Client Input",
-                    "source_quote": q,
-                    "source_reply": reply_label,
-                    "requires_scope_approval": False,
-                }
-            )
-    return records
 
 
-def reply_quote_relevant_to_item(title: str, quote: str) -> bool:
-    """Reject a verified quote when it is not about the requirement being updated."""
-    t = normalize_dependency_key(title)
-    q = normalize_dependency_key(quote)
-    aliases = {
-        "administrator management": {
-            "administrator",
-            "administration",
-            "admin",
-            "dashboard",
-            "organizer",
-        },
-        "centralized database": {
-            "database",
-            "data store",
-            "centralized database",
-            "shared database",
-        },
-        "student authentication": {
-            "student",
-            "authentication",
-            "login",
-            "register",
-            "email domain",
-        },
-        "organizer event management": {
-            "organizer",
-            "event",
-            "create",
-            "publish",
-            "cancel",
-        },
-        "organizer participant tracking": {
-            "organizer",
-            "participant",
-            "attendee",
-            "registration",
-            "list",
-            "count",
-        },
-        "event registration": {"event", "registration", "register", "capacity"},
-        "manage own registrations": {"student", "registration", "cancel", "transfer"},
-    }
-    required = aliases.get(t)
-    if required is not None:
-        return any(term in q for term in required)
-    title_tokens = {w for w in t.split() if len(w) > 3}
-    quote_tokens = set(q.split())
-    if not title_tokens:
-        return False
-    return bool(title_tokens & quote_tokens)
 
 
 
@@ -1313,6 +1204,7 @@ def run_initial_analysis(request_text: str):
         extract_deadline=extract_deadline,
         now_ts=now_ts,
         is_rejected_or_negated=is_rejected_or_negated,
+        is_client_dependency_statement=is_client_dependency_statement,
         recompute_project_summary=recompute_project_summary,
         source_for_item=source_for_item,
         sync_generated_outputs=sync_generated_outputs,
@@ -1342,6 +1234,7 @@ def _reply_analysis_dependencies():
         is_rejected_or_negated=is_rejected_or_negated,
         now_ts=now_ts,
         proposal_matches_item=proposal_matches_item,
+        is_commercial_term=is_commercial_term,
         rebuild_approved_scope_state=rebuild_approved_scope_state,
         record_declined_item=record_declined_item,
         reply_quote_relevant_to_item=reply_quote_relevant_to_item,

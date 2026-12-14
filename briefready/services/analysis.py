@@ -6,6 +6,7 @@ from briefready_core import build_followup_message
 from briefready.ai.client import call_gemini_structured
 from briefready.ai.prompts import initial_request_prompt
 from briefready.domain.requirements import InitialBriefResponse
+from briefready.domain.scope import filter_explicit_client_inputs, is_intake_invitation
 
 @dataclass(frozen=True)
 class InitialAnalysisDependencies:
@@ -18,6 +19,7 @@ class InitialAnalysisDependencies:
     source_for_item: Callable[..., str | None]
     sync_generated_outputs: Callable[[], None]
     verify_verbatim_quote: Callable[..., tuple[bool, str]]
+    is_client_dependency_statement: Callable[[str], bool]
 
 
 def run_initial_analysis(request_text: str, state, deps: InitialAnalysisDependencies):
@@ -43,6 +45,8 @@ def run_initial_analysis(request_text: str, state, deps: InitialAnalysisDependen
     next_id = 1
 
     for it in res.items:
+        if is_intake_invitation(it.quote) or deps.is_client_dependency_statement(it.quote):
+            continue
         if it.is_rejected_suggestion or deps.is_rejected_or_negated(it.quote):
             _, declined_quote = deps.verify_verbatim_quote(it.quote, source_text)
             declined_records.append(
@@ -108,7 +112,9 @@ def run_initial_analysis(request_text: str, state, deps: InitialAnalysisDependen
         res.project_summary, final_items
     )
     state.deliverables = list(res.deliverables_checklist)
-    state.client_inputs = list(res.client_inputs_checklist)
+    state.client_inputs = filter_explicit_client_inputs(
+        list(res.client_inputs_checklist), request_text
+    )
     state.client_dependencies = []
     state.original_baseline = {
         "project_summary": state.project_summary,

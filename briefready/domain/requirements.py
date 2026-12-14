@@ -209,6 +209,7 @@ ChangeCategory = Literal[
     "Scope Reduction",
     "Dependency Change",
     "Timeline Change",
+    "Commercial Term",
     "Ambiguous",
 ]
 
