@@ -640,6 +640,12 @@ def get_completeness_followup_items() -> list[dict]:
     return completeness_followup_items(records)
 
 
+def select_followup_items(keys: list[str]) -> None:
+    """Select every requirement and brief-completeness follow-up candidate."""
+    for key in keys:
+        st.session_state[key] = True
+
+
 def get_future_possibility_items() -> list[dict]:
     return [
         it for it in st.session_state.brief_items if it.get("is_future_possibility")
@@ -2050,6 +2056,20 @@ else:
             st.subheader("Choose questions for the client follow-up")
             completeness_items = get_completeness_followup_items()
             selected = []
+            all_checkbox_keys = [
+                *(f"workspace_prob_{item['id']}" for item in open_problems),
+                *(
+                    f"workspace_completeness_{item['id']}"
+                    for item in completeness_items
+                ),
+            ]
+            if all_checkbox_keys:
+                st.button(
+                    "Select everything",
+                    key="select_everything_for_followup",
+                    on_click=select_followup_items,
+                    args=(all_checkbox_keys,),
+                )
             if open_problems:
                 st.markdown("**Requirement questions**")
                 icons = {

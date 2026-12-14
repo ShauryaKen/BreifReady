@@ -5,6 +5,10 @@ import types as pytypes
 
 import test_ingestion_and_reliability as base
 from briefready.services.followup import FOLLOWUP_DRAFT_PROMPT
+from briefready.services.completeness import (
+    assess_project_brief_completeness,
+    completeness_followup_items,
+)
 
 ORIGINAL = """Initial Client Brief
 
@@ -227,6 +231,29 @@ def test_followup_can_include_brief_completeness_gaps(monkeypatch):
     msg = at.session_state["followup_msg_input"].lower()
     assert "budget range and currency" in msg
     assert "not specified" not in msg
+
+
+def test_select_everything_checks_requirements_and_completeness(monkeypatch):
+    at = run_all(monkeypatch)
+    requirement_keys = [
+        f"workspace_prob_{item['id']}"
+        for item in at.session_state["brief_items"]
+        if item.get("status") in ("Pending", "Unclear", "Missing")
+        and not item.get("is_future_possibility")
+    ]
+    completeness_records = assess_project_brief_completeness(
+        at.session_state["original_request_record"],
+        at.session_state["reply_records"],
+    )
+    completeness_keys = [
+        f"workspace_completeness_{item['id']}"
+        for item in completeness_followup_items(completeness_records)
+    ]
+
+    at = base.click(at, "Select everything")
+
+    assert all(at.session_state[key] for key in requirement_keys)
+    assert all(at.session_state[key] for key in completeness_keys)
 
 
 def test_dependencies_are_separate_and_specific(monkeypatch):
